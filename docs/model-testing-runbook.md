@@ -44,3 +44,22 @@ Deploying migrations only creates storage. Ingestion must actually record gatewa
 Compare the DL challenger with the existing ML detector under the same split and alert budget. Keep ML serving unless DL improves the predeclared business proxy at acceptable inference cost. Current synthetic DL experiments demonstrate implementation only, not production uplift.
 
 MLflow records experiments; it does not certify accuracy or business impact. k6 measures API load/latency, not model quality. The earlier k6 run was local and synthetic; live API load testing is outside this dataset-only run.
+
+
+## Hosted simulated batch
+
+`scripts/benchmarks/hosted_demo_test.py` publishes a separately identifiable synthetic batch to the hosted demo database. It adds to dashboard totals. Transactions carry `provenance=simulated`, `batch_id`, a SIMULATED description and metadata; attempts/outcomes link back to those transactions. Simulated event/availability times are historical scenarios, not proof that events were observed then.
+
+The generator uses 400 days of cash history, independently sampled retry outcomes and four injected telemetry incidents. Model evaluation reads back only this batch, verifies per-table content checksums, and trains in a temporary local database. Models remain local experimental/shadow candidates. Existing site transactions and active models are not modified.
+
+Publish only once with explicit authorization:
+
+```powershell
+.venv\Scripts\python.exe -m scripts.benchmarks.hosted_demo_test --batch simtest_20261206_v1 --publish
+```
+
+To repeat evaluation without inserting anything, omit `--publish`. Existing batch IDs are rejected on publication. Reports and local model artifacts live under `artifacts/production-testing/<batch>/`; MLflow uses the local tracking database. Database changes and MLflow writes are separate steps: a model failure after publication leaves the labelled batch available for investigation.
+
+This is a simulation benchmark, not certified results, authentic payment history, or measured revenue uplift. Retry labels follow an explicit simulated response model; success against those labels does not validate real customer behaviour. DL uses four held-out simulated incidents, so its results have limited statistical support. The script does not execute live payments or stress-test the deployed API.
+
+To remove a batch later, delete its linked `ops.payment_attempts` and `ops.retry_outcomes` first, then only `transactions` with the exact batch ID, in a transaction. Do not truncate tables or use the generic force-backfill tool. Review any subsequently derived predictions before cleanup.

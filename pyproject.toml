@@ -28,6 +28,7 @@ dependencies = [
     "xgboost>=2.1",
     "scikit-learn>=1.4",
     "joblib>=1.4",
+    "onnxruntime>=1.20,<2",
     # Stripe / Plaid
     "stripe>=8.0",
     "plaid-python>=16.0",
@@ -63,6 +64,7 @@ dev = [
 ]
 dl = [
     "torch>=2.3,<3.0",
+    "onnx>=1.17,<2",
 ]
 
 [[tool.uv.index]]

@@ -14,5 +14,7 @@ services:
         value: "true"
       - key: DATABASE_URL
         sync: false # Set to Neon / Supabase / Render PostgreSQL URL in Render dashboard
+      - key: DL_SHADOW_ENABLED
+        value: "true"
       - key: MODEL_REGISTRY_PATH
         value: /models/

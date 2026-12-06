@@ -133,6 +133,15 @@ def build_ml_router(
     router = APIRouter()
     serving_cache = ModelServingCache()
 
+    @router.get("/api/ml/shadow/ops")
+    def api_shadow_ops(
+        _actor: dict[str, Any] = Depends(require_roles("admin", "ops", "cfo")),
+    ):
+        from scripts.ml.shadow_ops import status
+
+        with get_conn(get_db_url()) as conn:
+            return status(conn)
+
     # -------------------------------------------------------------------------
     # ML REGISTRY, HEALTH, SERVING & MONITORING
     # -------------------------------------------------------------------------

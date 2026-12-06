@@ -1,0 +1,234 @@
+{
+  "version": "lstm-shadow-2e4d51a4f9f7",
+  "artifact_sha256": "2e4d51a4f9f71caf5784c4471d8141a1bd31a9995f835df8d196d6e4f2876a7e",
+  "seq_len": 8,
+  "feature_columns": [
+    "attempt_count",
+    "failure_rate",
+    "timeout_rate",
+    "latency_p50_ms",
+    "latency_p95_ms",
+    "retry_frequency",
+    "is_missing_bucket",
+    "is_low_volume"
+  ],
+  "normalization": {
+    "feature_columns": [
+      "attempt_count",
+      "failure_rate",
+      "timeout_rate",
+      "latency_p50_ms",
+      "latency_p95_ms",
+      "retry_frequency",
+      "is_missing_bucket",
+      "is_low_volume"
+    ],
+    "means": [
+      39.860416666666666,
+      0.043771370751762184,
+      0.004603770303064447,
+      292.29010416666665,
+      463.20229166666655,
+      0.031398035155898445,
+      0.0,
+      0.0
+    ],
+    "stds": [
+      8.064408419699626,
+      0.034246080863224,
+      0.011484672317349148,
+      142.49986277767363,
+      229.52972197689326,
+      0.030987827478509925,
+      1.0,
+      1.0
+    ]
+  },
+  "threshold": 1.5559144020080566,
+  "validation_provenance": "simulated",
+  "batch": "simtest_20261206_v1",
+  "mlflow_run_id": "866de2a443e54e888728739760ba7c82",
+  "benchmark": {
+    "seasonal_threshold": {
+      "total_incidents": 4,
+      "detected_incidents": 3,
+      "total_alerts": 50,
+      "false_alerts": 24,
+      "incident_precision": 0.52,
+      "incident_recall": 0.75,
+      "median_detection_delay_sec": 0.0,
+      "false_alerts_per_rail_day": 1.7143,
+      "operator_workload_alerts": 50,
+      "per_incident_type": {
+        "sustained_latency_degradation": {
+          "total": 1,
+          "detected": 1,
+          "recall": 1.0
+        },
+        "failure_spike": {
+          "total": 1,
+          "detected": 1,
+          "recall": 1.0
+        },
+        "traffic_drop": {
+          "total": 1,
+          "detected": 1,
+          "recall": 1.0
+        },
+        "delayed_telemetry": {
+          "total": 1,
+          "detected": 0,
+          "recall": 0.0
+        }
+      }
+    },
+    "rolling_robust_mad": {
+      "total_incidents": 4,
+      "detected_incidents": 4,
+      "total_alerts": 88,
+      "false_alerts": 76,
+      "incident_precision": 0.1364,
+      "incident_recall": 1.0,
+      "median_detection_delay_sec": 0.0,
+      "false_alerts_per_rail_day": 5.4286,
+      "operator_workload_alerts": 88,
+      "per_incident_type": {
+        "sustained_latency_degradation": {
+          "total": 1,
+          "detected": 1,
+          "recall": 1.0
+        },
+        "failure_spike": {
+          "total": 1,
+          "detected": 1,
+          "recall": 1.0
+        },
+        "traffic_drop": {
+          "total": 1,
+          "detected": 1,
+          "recall": 1.0
+        },
+        "delayed_telemetry": {
+          "total": 1,
+          "detected": 1,
+          "recall": 1.0
+        }
+      }
+    },
+    "isolation_forest": {
+      "total_incidents": 4,
+      "detected_incidents": 3,
+      "total_alerts": 27,
+      "false_alerts": 12,
+      "incident_precision": 0.5556,
+      "incident_recall": 0.75,
+      "median_detection_delay_sec": 900.0,
+      "false_alerts_per_rail_day": 0.8571,
+      "operator_workload_alerts": 27,
+      "per_incident_type": {
+        "sustained_latency_degradation": {
+          "total": 1,
+          "detected": 1,
+          "recall": 1.0
+        },
+        "failure_spike": {
+          "total": 1,
+          "detected": 1,
+          "recall": 1.0
+        },
+        "traffic_drop": {
+          "total": 1,
+          "detected": 1,
+          "recall": 1.0
+        },
+        "delayed_telemetry": {
+          "total": 1,
+          "detected": 0,
+          "recall": 0.0
+        }
+      }
+    },
+    "lstm_autoencoder_clean": {
+      "total_incidents": 4,
+      "detected_incidents": 4,
+      "total_alerts": 60,
+      "false_alerts": 24,
+      "incident_precision": 0.6,
+      "incident_recall": 1.0,
+      "median_detection_delay_sec": 0.0,
+      "false_alerts_per_rail_day": 1.7143,
+      "operator_workload_alerts": 60,
+      "per_incident_type": {
+        "sustained_latency_degradation": {
+          "total": 1,
+          "detected": 1,
+          "recall": 1.0
+        },
+        "failure_spike": {
+          "total": 1,
+          "detected": 1,
+          "recall": 1.0
+        },
+        "traffic_drop": {
+          "total": 1,
+          "detected": 1,
+          "recall": 1.0
+        },
+        "delayed_telemetry": {
+          "total": 1,
+          "detected": 1,
+          "recall": 1.0
+        }
+      },
+      "payment_recall": 1.0,
+      "ingestion_recall": 1.0,
+      "train_ms": 15784.86,
+      "inference_ms": 15.93,
+      "peak_memory_mb": 67.62,
+      "mean_anomaly_score": 0.2066,
+      "probability_calibrated": false,
+      "top_diagnostic_feature": "failure_rate"
+    },
+    "lstm_autoencoder_contaminated_5pct": {
+      "total_incidents": 4,
+      "detected_incidents": 3,
+      "total_alerts": 61,
+      "false_alerts": 26,
+      "incident_precision": 0.5738,
+      "incident_recall": 0.75,
+      "median_detection_delay_sec": 0.0,
+      "false_alerts_per_rail_day": 1.8571,
+      "operator_workload_alerts": 61,
+      "per_incident_type": {
+        "sustained_latency_degradation": {
+          "total": 1,
+          "detected": 0,
+          "recall": 0.0
+        },
+        "failure_spike": {
+          "total": 1,
+          "detected": 1,
+          "recall": 1.0
+        },
+        "traffic_drop": {
+          "total": 1,
+          "detected": 1,
+          "recall": 1.0
+        },
+        "delayed_telemetry": {
+          "total": 1,
+          "detected": 1,
+          "recall": 1.0
+        }
+      }
+    }
+  },
+  "export_max_abs_error": 5.960464477539062e-07,
+  "export_windows_verified": 2674,
+  "supported_rails": [
+    "stripe",
+    "plaid"
+  ],
+  "supported_stage": "authorize",
+  "mode": "shadow"
+}

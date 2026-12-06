@@ -358,6 +358,10 @@ async def startup_event():
 
     _db_ready.set()
 
+    from scripts.ml.shadow_ops import start_worker
+
+    app.state.shadow_worker = start_worker(DATABASE_URL)
+
     if DEMO_MODE:
         console.log(
             f"[cyan]DEMO MODE ON — synthetic transactions every {DEMO_INTERVAL_SEC}s[/cyan]"
@@ -369,6 +373,9 @@ async def startup_event():
 @app.on_event("shutdown")
 async def shutdown_event():
     """Close PostgreSQL connection pools cleanly on server shutdown."""
+    worker = getattr(app.state, "shadow_worker", None)
+    if worker:
+        worker[0].set()
     close_pools()
 
 
@@ -3246,7 +3253,19 @@ async def health_check():
     try:
         with get_conn(DATABASE_URL) as conn:
             count = int(conn.execute("SELECT COUNT(*) FROM transactions").fetchone()[0] or 0)
-        return {"status": "healthy", "transactions": count, "demo_mode": DEMO_MODE}
+            from scripts.ml.shadow_ops import status as shadow_status
+
+            shadow = {"status": "unavailable"}
+            with contextlib.suppress(Exception):
+                detail = shadow_status(conn)
+                shadow = {k: detail[k] for k in ("status", "model_version", "enabled")}
+        return {
+            "status": "healthy",
+            "transactions": count,
+            "demo_mode": DEMO_MODE,
+            "release": os.getenv("RENDER_GIT_COMMIT"),
+            "dl_shadow": shadow,
+        }
     except Exception as e:
         return {"status": "unhealthy", "error": str(e)}
 

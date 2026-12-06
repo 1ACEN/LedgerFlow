@@ -2,6 +2,7 @@ import React from 'react';
 import { fmt_usd } from '../../lib/api';
 import { useAuth } from '../auth/AuthContext';
 import { useMlPlatform } from './useMlPlatform';
+import { ShadowOpsCard } from './ShadowOpsCard';
 
 export const MlPlatformTab: React.FC<{ refreshKey?: number }> = ({ refreshKey }) => {
   const { user } = useAuth();
@@ -38,6 +39,8 @@ export const MlPlatformTab: React.FC<{ refreshKey?: number }> = ({ refreshKey })
           {actionMsg}
         </div>
       )}
+
+      <ShadowOpsCard />
 
       {/* Serving Health & Drift Strip */}
       <div

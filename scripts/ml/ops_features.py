@@ -171,6 +171,7 @@ def extract_ops_bucket_series(
     min_volume_threshold: int = 5,
     rail_filter: str | None = None,
     stage_filter: str | None = None,
+    require_gateway_latency: bool = False,
 ) -> pl.DataFrame:
     """
     Extract time-bucketed features per `(rail, stage)` with contiguous zero-filled
@@ -193,6 +194,12 @@ def extract_ops_bucket_series(
         clauses.append("stage = %s")
         params.append(stage_filter)
 
+    if require_gateway_latency:
+        clauses.append("""transaction_id IN (
+            SELECT transaction_id FROM transactions
+            WHERE provenance = 'simulated'
+               OR metadata_json::jsonb->>'gateway_latency_ms' IS NOT NULL
+        )""")
     where_sql = " AND ".join(clauses)
     query = f"""
         SELECT

@@ -402,18 +402,24 @@ def run_controlled_dl_comparison(
     seq_len: int = 8,
     seed: int = 42,
     contaminated_ratio: float = 0.05,
+    replay: tuple[pl.DataFrame, list[dict[str, Any]], float] | None = None,
 ) -> dict[str, Any]:
     """
     Run controlled comparison of Seasonal, Rolling MAD, Isolation Forest, and
     PyTorch LSTM Autoencoder on identical held-out multi-incident synthetic periods,
     including contaminated-training sensitivity and CPU latency/memory benchmarks.
     """
-    df, incidents, eval_rail_days = generate_synthetic_incident_replay(seed=seed)
-    split_ts = datetime(2026, 9, 8, 0, 0, tzinfo=UTC)  # Days 1..7 train/val, 8..14 held-out test
+    df, incidents, eval_rail_days = (
+        replay if replay is not None else generate_synthetic_incident_replay(seed=seed)
+    )
+    start_ts = df["bucket_ts"].min()
+    if not isinstance(start_ts, datetime):
+        raise ValueError("Incident replay requires non-empty timestamped features")
+    split_ts = start_ts + timedelta(days=7)  # Days 1..7 train/val, 8..14 held-out test
     train_full = df.filter(pl.col("bucket_ts") < split_ts)
     test_df = df.filter(pl.col("bucket_ts") >= split_ts)
 
-    val_cutoff = datetime(2026, 9, 6, 0, 0, tzinfo=UTC)
+    val_cutoff = start_ts + timedelta(days=5)
     tr_df = train_full.filter(pl.col("bucket_ts") < val_cutoff)
     va_df = train_full.filter(pl.col("bucket_ts") >= val_cutoff)
 
