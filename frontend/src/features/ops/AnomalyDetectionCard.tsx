@@ -2,7 +2,7 @@ import type { AnomalyFlag } from './useOps';
 
 interface AnomalyDetectionCardProps {
   anomalies: AnomalyFlag[];
-  healthScore: number;
+  healthScore: number | null;
   status: string;
 }
 
@@ -33,7 +33,7 @@ export const AnomalyDetectionCard = ({
         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
           <div className="demo-badge">
             <span className="demo-dot" />
-            <span>{status} ({healthScore}/100)</span>
+            <span>{healthScore != null ? `${status} (${healthScore}/100)` : status}</span>
           </div>
         </div>
       </div>

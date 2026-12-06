@@ -27,6 +27,9 @@ SCHEMA_SQL = """
 
 CREATE SCHEMA IF NOT EXISTS analytics;
 CREATE SCHEMA IF NOT EXISTS ml;
+CREATE SCHEMA IF NOT EXISTS ops;
+CREATE SCHEMA IF NOT EXISTS audit;
+CREATE SCHEMA IF NOT EXISTS aiops;
 
 -- =============================================================================
 -- CORE TABLES
@@ -52,6 +55,8 @@ CREATE TABLE IF NOT EXISTS transactions (
     amount              BIGINT NOT NULL,       -- Cents in source currency
     currency            CHAR(3) NOT NULL,      -- ISO 4217
     fx_rate             DOUBLE PRECISION NOT NULL DEFAULT 1.0,
+    fx_rate_source      VARCHAR,
+    fx_rate_date        DATE,
     net_amount          BIGINT NOT NULL,       -- After fees
     fee_amount          BIGINT NOT NULL DEFAULT 0,
     customer_id         VARCHAR,
@@ -68,12 +73,58 @@ CREATE TABLE IF NOT EXISTS transactions (
     is_recurring        BOOLEAN DEFAULT FALSE,
     description         VARCHAR,
     metadata_json       JSONB,
+    provenance          VARCHAR NOT NULL DEFAULT 'observed',
     ingested_at         TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
     batch_id            VARCHAR,
-    -- Derived (computed & stored on insert/update)
-    amount_usd          DOUBLE PRECISION GENERATED ALWAYS AS (amount * fx_rate / 100.0) STORED,
-    net_amount_usd      DOUBLE PRECISION GENERATED ALWAYS AS (net_amount * fx_rate / 100.0) STORED,
-    fee_amount_usd      DOUBLE PRECISION GENERATED ALWAYS AS (fee_amount * fx_rate / 100.0) STORED
+    invoice_id          VARCHAR,
+    original_transaction_id VARCHAR,
+    last_event_time     TIMESTAMP WITH TIME ZONE,
+    last_event_version  INTEGER NOT NULL DEFAULT 1,
+    -- Derived (computed & stored on insert/update using ISO-4217 minor-unit exponents)
+    amount_usd          DOUBLE PRECISION GENERATED ALWAYS AS (
+        CASE
+            WHEN currency IN ('BIF','CLP','DJF','GNF','ISK','JPY','KMF','KRW','PYG','RWF','UGX','VND','VUV','XAF','XOF','XPF')
+                THEN amount * fx_rate
+            WHEN currency IN ('BHD','IQD','JOD','KWD','LYD','OMR','TND')
+                THEN amount * fx_rate / 1000.0
+            ELSE amount * fx_rate / 100.0
+        END
+    ) STORED,
+    net_amount_usd      DOUBLE PRECISION GENERATED ALWAYS AS (
+        CASE
+            WHEN currency IN ('BIF','CLP','DJF','GNF','ISK','JPY','KMF','KRW','PYG','RWF','UGX','VND','VUV','XAF','XOF','XPF')
+                THEN net_amount * fx_rate
+            WHEN currency IN ('BHD','IQD','JOD','KWD','LYD','OMR','TND')
+                THEN net_amount * fx_rate / 1000.0
+            ELSE net_amount * fx_rate / 100.0
+        END
+    ) STORED,
+    fee_amount_usd      DOUBLE PRECISION GENERATED ALWAYS AS (
+        CASE
+            WHEN currency IN ('BIF','CLP','DJF','GNF','ISK','JPY','KMF','KRW','PYG','RWF','UGX','VND','VUV','XAF','XOF','XPF')
+                THEN fee_amount * fx_rate
+            WHEN currency IN ('BHD','IQD','JOD','KWD','LYD','OMR','TND')
+                THEN fee_amount * fx_rate / 1000.0
+            ELSE fee_amount * fx_rate / 100.0
+        END
+    ) STORED
+);
+
+-- Immutable historical state snapshots for point-in-time reconstruction
+CREATE TABLE IF NOT EXISTS transactions_history (
+    history_id          VARCHAR PRIMARY KEY,
+    transaction_id      VARCHAR NOT NULL,
+    version_seq         INTEGER NOT NULL DEFAULT 1,
+    valid_from          TIMESTAMP WITH TIME ZONE NOT NULL,
+    valid_to            TIMESTAMP WITH TIME ZONE,
+    status              VARCHAR NOT NULL,
+    amount              BIGINT NOT NULL,
+    net_amount          BIGINT NOT NULL,
+    fee_amount          BIGINT NOT NULL,
+    amount_usd          DOUBLE PRECISION NOT NULL,
+    decline_code        VARCHAR,
+    ingested_at         TIMESTAMP WITH TIME ZONE NOT NULL,
+    recorded_at         TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
 );
 
 -- Customer dimension
@@ -108,6 +159,203 @@ CREATE TABLE IF NOT EXISTS users (
     created_at          TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
 );
 
+-- Server-validated user sessions
+CREATE TABLE IF NOT EXISTS auth_sessions (
+    session_id          VARCHAR PRIMARY KEY,
+    token_hash          VARCHAR UNIQUE NOT NULL,
+    user_id             VARCHAR NOT NULL,
+    username            VARCHAR NOT NULL,
+    role_id             VARCHAR NOT NULL,
+    created_at          TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+    expires_at          TIMESTAMP WITH TIME ZONE NOT NULL,
+    revoked_at          TIMESTAMP WITH TIME ZONE
+);
+
+-- Dated FX rates with source attribution (USD per 1 major unit of currency)
+CREATE TABLE IF NOT EXISTS fx_rates (
+    rate_id             VARCHAR PRIMARY KEY,
+    currency            CHAR(3) NOT NULL,
+    quote_currency      CHAR(3) NOT NULL DEFAULT 'USD',
+    rate_date           DATE NOT NULL,
+    rate                DOUBLE PRECISION NOT NULL CHECK (rate > 0),
+    source              VARCHAR NOT NULL,
+    created_at          TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+    UNIQUE (currency, quote_currency, rate_date, source)
+);
+
+INSERT INTO fx_rates (rate_id, currency, quote_currency, rate_date, rate, source) VALUES
+    ('fx_usd_20250101', 'USD', 'USD', '2025-01-01', 1.0, 'base_usd'),
+    ('fx_eur_20250101', 'EUR', 'USD', '2025-01-01', 1.0870, 'ecb_reference'),
+    ('fx_gbp_20250101', 'GBP', 'USD', '2025-01-01', 1.2658, 'boe_reference'),
+    ('fx_cad_20250101', 'CAD', 'USD', '2025-01-01', 0.7300, 'boc_reference'),
+    ('fx_aud_20250101', 'AUD', 'USD', '2025-01-01', 0.6500, 'rba_reference'),
+    ('fx_jpy_20250101', 'JPY', 'USD', '2025-01-01', 0.0067, 'boj_reference'),
+    ('fx_chf_20250101', 'CHF', 'USD', '2025-01-01', 1.1300, 'snb_reference'),
+    ('fx_cny_20250101', 'CNY', 'USD', '2025-01-01', 0.1380, 'pboc_reference'),
+    ('fx_inr_20250101', 'INR', 'USD', '2025-01-01', 0.0119, 'rbi_reference'),
+    ('fx_sgd_20250101', 'SGD', 'USD', '2025-01-01', 0.7450, 'mas_reference'),
+    ('fx_krw_20250101', 'KRW', 'USD', '2025-01-01', 0.00072, 'bok_reference'),
+    ('fx_bhd_20250101', 'BHD', 'USD', '2025-01-01', 2.6525, 'cbb_reference'),
+    ('fx_kwd_20250101', 'KWD', 'USD', '2025-01-01', 3.2500, 'cbk_reference'),
+    ('fx_omr_20250101', 'OMR', 'USD', '2025-01-01', 2.5974, 'cbo_reference')
+ON CONFLICT (currency, quote_currency, rate_date, source) DO NOTHING;
+
+-- Payout-to-deposit reconciliation matches (supports one-to-one & explicit one-to-many allocations)
+CREATE TABLE IF NOT EXISTS settlement_matches (
+    match_id                VARCHAR PRIMARY KEY,
+    payout_transaction_id   VARCHAR NOT NULL,
+    settlement_reference    VARCHAR NOT NULL,
+    allocation_mode         VARCHAR NOT NULL DEFAULT 'single', -- single | split_allocation
+    expected_amount_minor   BIGINT NOT NULL,
+    matched_amount_minor    BIGINT NOT NULL,
+    amount_difference_minor BIGINT NOT NULL DEFAULT 0,
+    currency                CHAR(3) NOT NULL,
+    status                  VARCHAR NOT NULL,                  -- candidate | ambiguous | confirmed | corrected | unmatched
+    ambiguity_reason        TEXT,
+    confirmed_by            VARCHAR,
+    confirmed_at            TIMESTAMP WITH TIME ZONE,
+    superseded_by_match_id  VARCHAR,
+    notes                   TEXT,
+    created_at              TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS settlement_allocations (
+    allocation_id           VARCHAR PRIMARY KEY,
+    match_id                VARCHAR NOT NULL REFERENCES settlement_matches(match_id) ON DELETE CASCADE,
+    settlement_reference    VARCHAR NOT NULL,
+    payout_transaction_id   VARCHAR NOT NULL,
+    allocated_amount_minor  BIGINT NOT NULL CHECK (allocated_amount_minor > 0),
+    currency                CHAR(3) NOT NULL,
+    created_at              TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+);
+
+-- Double-entry balanced accounting journal & explicit reversals
+CREATE TABLE IF NOT EXISTS journal_entries (
+    entry_id                VARCHAR PRIMARY KEY,
+    reference_txn_id        VARCHAR,
+    description             TEXT NOT NULL,
+    currency                CHAR(3) NOT NULL,
+    entry_date              DATE NOT NULL,
+    status                  VARCHAR NOT NULL DEFAULT 'posted', -- posted | reversed
+    reverses_entry_id       VARCHAR,
+    created_by              VARCHAR NOT NULL,
+    created_at              TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS journal_lines (
+    line_id                 VARCHAR PRIMARY KEY,
+    entry_id                VARCHAR NOT NULL REFERENCES journal_entries(entry_id) ON DELETE CASCADE,
+    account_code            VARCHAR NOT NULL,
+    side                    VARCHAR NOT NULL CHECK (side IN ('debit', 'credit')),
+    amount_minor            BIGINT NOT NULL CHECK (amount_minor > 0),
+    currency                CHAR(3) NOT NULL,
+    fx_rate                 DOUBLE PRECISION NOT NULL CHECK (fx_rate > 0),
+    amount_usd              DOUBLE PRECISION NOT NULL
+);
+
+-- Audit & Governance Tables
+CREATE TABLE IF NOT EXISTS audit.dataset_snapshots (
+    snapshot_id              VARCHAR PRIMARY KEY,
+    created_at               TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+    cutoff_at                TIMESTAMP WITH TIME ZONE NOT NULL,
+    provenance_summary_json  JSONB NOT NULL,
+    counts_json              JSONB NOT NULL,
+    checksum_sha256          VARCHAR NOT NULL,
+    extraction_queries_json  JSONB NOT NULL,
+    notes                    TEXT
+);
+
+CREATE TABLE IF NOT EXISTS audit.metric_definitions (
+    metric_key      VARCHAR PRIMARY KEY,
+    name            VARCHAR NOT NULL,
+    numerator       TEXT NOT NULL,
+    denominator     TEXT NOT NULL,
+    currency        VARCHAR NOT NULL,
+    time_window     VARCHAR NOT NULL,
+    filters         TEXT NOT NULL,
+    owner           VARCHAR NOT NULL,
+    source_query    TEXT NOT NULL,
+    updated_at      TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS audit.admin_actions (
+    action_id       VARCHAR PRIMARY KEY,
+    actor_username  VARCHAR NOT NULL,
+    actor_role      VARCHAR NOT NULL,
+    action_type     VARCHAR NOT NULL,
+    target_resource VARCHAR,
+    details_json    JSONB,
+    created_at      TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+);
+
+-- =============================================================================
+-- DURABLE EVENT INBOX, CHECKPOINTS, REPLAY & INCREMENTAL CASH SUMMARY (Phase 2)
+-- =============================================================================
+
+CREATE TABLE IF NOT EXISTS event_inbox (
+    inbox_id            VARCHAR PRIMARY KEY,
+    provider            VARCHAR NOT NULL,
+    provider_event_id   VARCHAR NOT NULL,
+    schema_version      VARCHAR NOT NULL DEFAULT '1.0',
+    receipt_time        TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+    event_time          TIMESTAMP WITH TIME ZONE NOT NULL,
+    processing_state    VARCHAR NOT NULL DEFAULT 'received', -- received | processing | processed | failed | quarantined
+    payload_reference   VARCHAR,
+    payload_json        JSONB,
+    payload_sha256      VARCHAR NOT NULL,
+    retain_until        TIMESTAMP WITH TIME ZONE NOT NULL,
+    payload_purged_at   TIMESTAMP WITH TIME ZONE,
+    attempt_count       INTEGER NOT NULL DEFAULT 0,
+    max_attempts        INTEGER NOT NULL DEFAULT 3,
+    next_retry_at       TIMESTAMP WITH TIME ZONE,
+    failure_details     TEXT,
+    quarantined_at      TIMESTAMP WITH TIME ZONE,
+    processed_at        TIMESTAMP WITH TIME ZONE,
+    checkpoint_seq      BIGSERIAL,
+    UNIQUE (provider, provider_event_id)
+);
+
+CREATE TABLE IF NOT EXISTS ingestion_checkpoints (
+    checkpoint_name     VARCHAR PRIMARY KEY,
+    last_checkpoint_seq BIGINT NOT NULL DEFAULT 0,
+    last_event_time     TIMESTAMP WITH TIME ZONE,
+    updated_at          TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS replay_runs (
+    replay_id                   VARCHAR PRIMARY KEY,
+    requested_by                VARCHAR NOT NULL,
+    provider                    VARCHAR,
+    window_start                TIMESTAMP WITH TIME ZONE,
+    window_end                  TIMESTAMP WITH TIME ZONE,
+    max_events                  INTEGER NOT NULL,
+    events_scanned              INTEGER NOT NULL DEFAULT 0,
+    events_replayed             INTEGER NOT NULL DEFAULT 0,
+    events_skipped_idempotent   INTEGER NOT NULL DEFAULT 0,
+    events_quarantined          INTEGER NOT NULL DEFAULT 0,
+    status                      VARCHAR NOT NULL,
+    details_json                JSONB,
+    started_at                  TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+    completed_at                TIMESTAMP WITH TIME ZONE
+);
+
+CREATE TABLE IF NOT EXISTS analytics.daily_cash_summary (
+    cash_date           DATE PRIMARY KEY,
+    inflows_usd         DOUBLE PRECISION NOT NULL DEFAULT 0,
+    outflows_usd        DOUBLE PRECISION NOT NULL DEFAULT 0,
+    net_flow_usd        DOUBLE PRECISION NOT NULL DEFAULT 0,
+    cumulative_cash_usd DOUBLE PRECISION NOT NULL DEFAULT 0,
+    txn_count           INTEGER NOT NULL DEFAULT 0,
+    recomputed_at       TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS dirty_periods (
+    affected_date       DATE PRIMARY KEY,
+    reason              VARCHAR NOT NULL,
+    marked_at           TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+    recomputed_at       TIMESTAMP WITH TIME ZONE
+);
+
 -- =============================================================================
 -- ML TABLES
 -- =============================================================================
@@ -132,6 +380,7 @@ CREATE TABLE IF NOT EXISTS ml.cash_flow_forecast (
     model_version           VARCHAR,
     model_trained_at        TIMESTAMP WITH TIME ZONE,
     feature_set_version     VARCHAR,
+    event_cutoff            TIMESTAMP WITH TIME ZONE,
     created_at              TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
     PRIMARY KEY (forecast_date, prediction_date)
 );
@@ -151,10 +400,12 @@ CREATE TABLE IF NOT EXISTS ml.decline_predictions (
     recommended_retry_at        TIMESTAMP WITH TIME ZONE,
     expected_recovery_usd       DOUBLE PRECISION,
     model_version               VARCHAR,
+    feature_version             VARCHAR,
+    event_cutoff                TIMESTAMP WITH TIME ZONE,
     scored_at                   TIMESTAMP WITH TIME ZONE DEFAULT NOW()
 );
 
--- Model registry
+-- Model registry (active champion summary)
 CREATE TABLE IF NOT EXISTS ml.model_registry (
     model_name          VARCHAR PRIMARY KEY,
     version             VARCHAR NOT NULL,
@@ -164,6 +415,266 @@ CREATE TABLE IF NOT EXISTS ml.model_registry (
     is_active           BOOLEAN DEFAULT TRUE,
     feature_columns     VARCHAR[],
     target_column       VARCHAR
+);
+
+-- Extended Model Versions with Full Lineage, Checksums, and Stage Enforcement (Phase 3)
+CREATE TABLE IF NOT EXISTS ml.model_versions (
+    model_name                  VARCHAR NOT NULL,
+    version                     VARCHAR NOT NULL,
+    stage                       VARCHAR NOT NULL DEFAULT 'candidate', -- candidate | shadow | canary | production | archived | retired
+    artifact_path               VARCHAR NOT NULL,
+    artifact_sha256             VARCHAR NOT NULL,
+    dataset_snapshot_id         VARCHAR NOT NULL,
+    feature_definition_version  VARCHAR NOT NULL,
+    git_revision                VARCHAR NOT NULL,
+    dependency_versions_json    JSONB NOT NULL DEFAULT '{}'::jsonb,
+    training_params_json        JSONB NOT NULL DEFAULT '{}'::jsonb,
+    metrics_json                JSONB NOT NULL DEFAULT '{}'::jsonb,
+    baseline_comparison_json    JSONB NOT NULL DEFAULT '{}'::jsonb,
+    feature_columns             VARCHAR[] NOT NULL,
+    target_column               VARCHAR,
+    is_legacy                   BOOLEAN NOT NULL DEFAULT FALSE,
+    evaluation_passed           BOOLEAN NOT NULL DEFAULT FALSE,
+    trained_at                  TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+    promoted_at                 TIMESTAMP WITH TIME ZONE,
+    created_at                  TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (model_name, version)
+);
+
+CREATE TABLE IF NOT EXISTS ml.promotion_history (
+    promotion_id        VARCHAR PRIMARY KEY,
+    model_name          VARCHAR NOT NULL,
+    from_version        VARCHAR,
+    to_version          VARCHAR NOT NULL,
+    from_stage          VARCHAR,
+    to_stage            VARCHAR NOT NULL,
+    actor_username      VARCHAR NOT NULL,
+    reason              TEXT NOT NULL,
+    gate_summary_json   JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at          TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS ml.pipeline_runs (
+    run_id                      VARCHAR PRIMARY KEY,
+    model_name                  VARCHAR NOT NULL,
+    stage                       VARCHAR NOT NULL, -- extract | validate | train | evaluate | compare | register | shadow | canary | promote
+    status                      VARCHAR NOT NULL, -- running | completed | failed | blocked
+    candidate_version           VARCHAR,
+    dataset_snapshot_id         VARCHAR,
+    feature_definition_version  VARCHAR,
+    failure_reason              TEXT,
+    stage_timings_json          JSONB NOT NULL DEFAULT '{}'::jsonb,
+    metrics_json                JSONB NOT NULL DEFAULT '{}'::jsonb,
+    started_at                  TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+    completed_at                TIMESTAMP WITH TIME ZONE
+);
+
+CREATE TABLE IF NOT EXISTS ml.feature_snapshots (
+    snapshot_id                 VARCHAR PRIMARY KEY,
+    model_name                  VARCHAR NOT NULL,
+    feature_definition_version  VARCHAR NOT NULL,
+    event_cutoff_at             TIMESTAMP WITH TIME ZONE NOT NULL,
+    data_availability_at        TIMESTAMP WITH TIME ZONE NOT NULL,
+    row_count                   INTEGER NOT NULL,
+    checksum_sha256             VARCHAR NOT NULL,
+    snapshot_path               VARCHAR,
+    created_at                  TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+);
+
+-- Serving audit logs & rollout/shadow tracking (Phase 5)
+CREATE TABLE IF NOT EXISTS ml.serving_logs (
+    log_id              VARCHAR PRIMARY KEY,
+    model_name          VARCHAR NOT NULL,
+    model_version       VARCHAR NOT NULL,
+    rollout_assignment  VARCHAR NOT NULL DEFAULT 'production', -- production | canary | shadow | fallback
+    input_hash          VARCHAR NOT NULL,
+    latency_ms          DOUBLE PRECISION NOT NULL,
+    status              VARCHAR NOT NULL, -- ok | fallback | error
+    shadow_version      VARCHAR,
+    shadow_diff         DOUBLE PRECISION,
+    created_at          TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+);
+
+-- Feature/prediction drift & quality monitoring snapshots (Phase 5)
+CREATE TABLE IF NOT EXISTS ml.drift_reports (
+    report_id           VARCHAR PRIMARY KEY,
+    model_name          VARCHAR NOT NULL,
+    sample_size         INTEGER NOT NULL,
+    psi_score           DOUBLE PRECISION,
+    ks_stat             DOUBLE PRECISION,
+    ks_p_value          DOUBLE PRECISION,
+    calibration_ece     DOUBLE PRECISION,
+    scoring_age_hours   DOUBLE PRECISION,
+    breach_sustained    BOOLEAN NOT NULL DEFAULT FALSE,
+    status              VARCHAR NOT NULL, -- ok | insufficient_samples | alert | cooldown
+    details_json        JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at          TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+);
+
+-- AIOps Incidents & Timeline (Phase 5)
+CREATE TABLE IF NOT EXISTS aiops.incidents (
+    incident_id         VARCHAR PRIMARY KEY,
+    title               VARCHAR NOT NULL,
+    severity            VARCHAR NOT NULL, -- low | medium | high | critical
+    state               VARCHAR NOT NULL DEFAULT 'open', -- open | acknowledged | resolved
+    owner               VARCHAR,
+    runbook             TEXT,
+    rail                VARCHAR,
+    source_signal       VARCHAR,
+    hypotheses_json     JSONB NOT NULL DEFAULT '[]'::jsonb,
+    onset_at            TIMESTAMP WITH TIME ZONE NOT NULL,
+    detected_at         TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+    acknowledged_at     TIMESTAMP WITH TIME ZONE,
+    resolved_at         TIMESTAMP WITH TIME ZONE,
+    mttd_seconds        DOUBLE PRECISION,
+    mtta_seconds        DOUBLE PRECISION,
+    mttr_seconds        DOUBLE PRECISION,
+    resolution_notes    TEXT
+);
+
+CREATE TABLE IF NOT EXISTS aiops.incident_timeline (
+    timeline_id         VARCHAR PRIMARY KEY,
+    incident_id         VARCHAR NOT NULL REFERENCES aiops.incidents(incident_id) ON DELETE CASCADE,
+    event_type          VARCHAR NOT NULL,
+    actor               VARCHAR NOT NULL,
+    message             TEXT NOT NULL,
+    created_at          TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+);
+
+-- =============================================================================
+-- OPERATIONS TELEMETRY (attempt-level latency, SLOs, recovery outcomes)
+-- =============================================================================
+
+-- One row per payment attempt. Powers p50/p95/p99 latency and SLO attainment.
+CREATE TABLE IF NOT EXISTS ops.payment_attempts (
+    attempt_id          VARCHAR PRIMARY KEY,
+    transaction_id      VARCHAR NOT NULL,
+    rail                VARCHAR NOT NULL,
+    stage               VARCHAR NOT NULL DEFAULT 'authorize',  -- authorize|capture|settle|webhook
+    attempt_no          SMALLINT NOT NULL DEFAULT 1,
+    latency_ms          INTEGER NOT NULL,
+    success             BOOLEAN NOT NULL,
+    error_code          VARCHAR,
+    attempted_at        TIMESTAMP WITH TIME ZONE NOT NULL,
+    created_at          TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+);
+
+-- Per-rail service-level objectives.
+CREATE TABLE IF NOT EXISTS ops.slo_targets (
+    rail                    VARCHAR PRIMARY KEY,
+    p95_target_ms           INTEGER NOT NULL,
+    availability_target_pct DOUBLE PRECISION NOT NULL DEFAULT 99.5,
+    updated_at              TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+);
+
+INSERT INTO ops.slo_targets (rail, p95_target_ms, availability_target_pct) VALUES
+    ('stripe', 300, 99.5),
+    ('plaid', 1500, 99.5),
+    ('ach', 1500, 99.5),
+    ('adyen', 300, 99.5),
+    ('wire', 3000, 99.0),
+    ('manual_journal', 250, 99.5)
+ON CONFLICT (rail) DO NOTHING;
+
+-- Measured outcomes of recovery attempts (calibrates the retry engine).
+CREATE TABLE IF NOT EXISTS ops.retry_outcomes (
+    outcome_id      VARCHAR PRIMARY KEY,
+    transaction_id  VARCHAR NOT NULL,
+    rail            VARCHAR,
+    attempted_at    TIMESTAMP WITH TIME ZONE NOT NULL,
+    attempt_no      SMALLINT DEFAULT 1,
+    outcome         VARCHAR NOT NULL,       -- recovered | failed | suppressed
+    recovered_usd   DOUBLE PRECISION DEFAULT 0,
+    model_version   VARCHAR,
+    created_at      TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+);
+
+-- Persisted value delivered by ops initiatives (routing, recovery, disputes).
+CREATE TABLE IF NOT EXISTS ops.impact_ledger (
+    entry_id        VARCHAR PRIMARY KEY,
+    category        VARCHAR NOT NULL,
+    description     VARCHAR,
+    amount_usd      DOUBLE PRECISION NOT NULL,
+    basis           VARCHAR,
+    entry_type      VARCHAR NOT NULL DEFAULT 'simulated', -- simulated | observed | incremental_vs_control
+    cohort          VARCHAR,
+    formula_version VARCHAR NOT NULL DEFAULT 'v1.0',
+    fees_usd        DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+    evidence_ref    VARCHAR,
+    invoice_id      VARCHAR,
+    period_start    DATE,
+    period_end      DATE,
+    recorded_at     TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+);
+
+-- Controlled recovery / routing experiments (Phase 4)
+CREATE TABLE IF NOT EXISTS ops.experiments (
+    experiment_id       VARCHAR PRIMARY KEY,
+    name                VARCHAR NOT NULL,
+    hypothesis          TEXT NOT NULL,
+    status              VARCHAR NOT NULL DEFAULT 'shadow', -- draft | shadow | running | stopped | completed
+    control_policy      VARCHAR NOT NULL,
+    candidate_policy    VARCHAR NOT NULL,
+    min_sample_size     INTEGER NOT NULL DEFAULT 50,
+    maturity_days       INTEGER NOT NULL DEFAULT 7,
+    stop_rule_json      JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at          TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+    stopped_at          TIMESTAMP WITH TIME ZONE
+);
+
+CREATE TABLE IF NOT EXISTS ops.experiment_assignments (
+    experiment_id       VARCHAR NOT NULL REFERENCES ops.experiments(experiment_id) ON DELETE CASCADE,
+    invoice_id          VARCHAR NOT NULL,
+    customer_id         VARCHAR,
+    cohort              VARCHAR NOT NULL CHECK (cohort IN ('control', 'candidate')),
+    assigned_at         TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+    mature_at           TIMESTAMP WITH TIME ZONE NOT NULL,
+    outcome             VARCHAR DEFAULT 'pending', -- pending | recovered | failed | suppressed
+    gross_recovered_usd DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+    fees_usd            DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+    net_recovered_usd   DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+    attempt_count       INTEGER NOT NULL DEFAULT 0,
+    duplicate_prevented BOOLEAN NOT NULL DEFAULT FALSE,
+    PRIMARY KEY (experiment_id, invoice_id)
+);
+
+CREATE TABLE IF NOT EXISTS ops.slo_breaches (
+    breach_id                   VARCHAR PRIMARY KEY,
+    rail                        VARCHAR NOT NULL,
+    stage                       VARCHAR NOT NULL,
+    window_start                TIMESTAMP WITH TIME ZONE NOT NULL,
+    window_end                  TIMESTAMP WITH TIME ZONE NOT NULL,
+    measured_p95_ms             DOUBLE PRECISION NOT NULL,
+    target_p95_ms               INTEGER NOT NULL,
+    error_budget_consumed_pct   DOUBLE PRECISION NOT NULL,
+    created_at                  TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS ops.dispute_actions (
+    action_id           VARCHAR PRIMARY KEY,
+    dispute_id          VARCHAR NOT NULL,
+    transaction_id      VARCHAR NOT NULL,
+    evidence_ready      BOOLEAN NOT NULL DEFAULT FALSE,
+    action_taken        VARCHAR NOT NULL,
+    outcome             VARCHAR DEFAULT 'pending',
+    deadline_breached   BOOLEAN NOT NULL DEFAULT FALSE,
+    acted_by            VARCHAR NOT NULL,
+    acted_at            TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+);
+
+-- Statistical anomalies detected over daily operational series.
+CREATE TABLE IF NOT EXISTS ml.ops_anomalies (
+    anomaly_id      VARCHAR PRIMARY KEY,
+    detected_at     TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+    metric          VARCHAR NOT NULL,
+    rail            VARCHAR,
+    severity        VARCHAR NOT NULL,        -- low | medium | high | info
+    title           VARCHAR NOT NULL,
+    description     TEXT,
+    confidence_pct  DOUBLE PRECISION,
+    status          VARCHAR DEFAULT 'open',
+    z_score         DOUBLE PRECISION,
+    metadata_json   JSONB
 );
 
 -- =============================================================================
@@ -304,10 +815,38 @@ CREATE INDEX IF NOT EXISTS idx_transactions_customer ON transactions(customer_id
 CREATE INDEX IF NOT EXISTS idx_transactions_type_status ON transactions(type, status);
 CREATE INDEX IF NOT EXISTS idx_transactions_source ON transactions(source);
 CREATE INDEX IF NOT EXISTS idx_transactions_dispute ON transactions(dispute_id);
+CREATE INDEX IF NOT EXISTS idx_attempts_rail_time ON ops.payment_attempts(rail, attempted_at);
+CREATE INDEX IF NOT EXISTS idx_attempts_transaction ON ops.payment_attempts(transaction_id);
+CREATE INDEX IF NOT EXISTS idx_attempts_latency ON ops.payment_attempts(latency_ms);
+CREATE INDEX IF NOT EXISTS idx_retry_outcomes_txn ON ops.retry_outcomes(transaction_id);
+CREATE INDEX IF NOT EXISTS idx_ops_anomalies_detected ON ml.ops_anomalies(detected_at);
 CREATE INDEX IF NOT EXISTS idx_cash_forecast_date ON ml.cash_flow_forecast(forecast_date);
 CREATE INDEX IF NOT EXISTS idx_decline_pred_customer ON ml.decline_predictions(customer_id);
 CREATE UNIQUE INDEX IF NOT EXISTS ux_transactions_id ON transactions(transaction_id);
 CREATE UNIQUE INDEX IF NOT EXISTS ux_transactions_idempotency ON transactions(idempotency_key);
+CREATE INDEX IF NOT EXISTS idx_auth_sessions_user ON auth_sessions(username);
+CREATE INDEX IF NOT EXISTS idx_fx_rates_lookup ON fx_rates(currency, quote_currency, rate_date DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_confirmed_payout_match
+    ON settlement_matches(payout_transaction_id) WHERE status = 'confirmed';
+CREATE UNIQUE INDEX IF NOT EXISTS ux_confirmed_settlement_single
+    ON settlement_matches(settlement_reference) WHERE status = 'confirmed' AND allocation_mode = 'single';
+CREATE INDEX IF NOT EXISTS idx_journal_lines_entry ON journal_lines(entry_id);
+CREATE INDEX IF NOT EXISTS idx_admin_actions_created ON audit.admin_actions(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_event_inbox_state_seq ON event_inbox(processing_state, checkpoint_seq);
+CREATE INDEX IF NOT EXISTS idx_event_inbox_event_time ON event_inbox(event_time);
+CREATE INDEX IF NOT EXISTS idx_dirty_periods_pending ON dirty_periods(affected_date) WHERE recomputed_at IS NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS ux_ml_one_production_per_model
+    ON ml.model_versions(model_name) WHERE stage = 'production';
+CREATE INDEX IF NOT EXISTS idx_ml_pipeline_runs_model ON ml.pipeline_runs(model_name, started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_ml_promotion_history_model ON ml.promotion_history(model_name, created_at DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_ops_impact_invoice_once
+    ON ops.impact_ledger(invoice_id) WHERE invoice_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_ops_exp_assign_cohort ON ops.experiment_assignments(experiment_id, cohort);
+CREATE INDEX IF NOT EXISTS idx_ml_serving_logs_created ON ml.serving_logs(model_name, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_aiops_incidents_state ON aiops.incidents(state, detected_at DESC);
+CREATE INDEX IF NOT EXISTS idx_transactions_invoice_id ON transactions(invoice_id);
+CREATE INDEX IF NOT EXISTS idx_transactions_orig_txn ON transactions(original_transaction_id);
+CREATE INDEX IF NOT EXISTS idx_txn_history_pit ON transactions_history(transaction_id, valid_from, valid_to);
 """
 
 

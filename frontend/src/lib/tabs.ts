@@ -11,6 +11,7 @@ export const TABS: TabDef[] = [
   { id: 'ops', label: 'Fintech Ops & AI' },
   { id: 'ar-aging', label: 'AR Aging' },
   { id: 'live-pipeline', label: 'Live Pipeline' },
+  { id: 'ml-platform', label: 'ML Platform & AIOps' },
 ];
 
 export const PORTED_TABS = new Set([
@@ -20,4 +21,5 @@ export const PORTED_TABS = new Set([
   'executive',
   'ops',
   'live-pipeline',
+  'ml-platform',
 ]);

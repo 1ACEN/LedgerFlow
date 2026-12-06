@@ -46,3 +46,12 @@ Thumbs.db
 # IDE
 .vscode/
 .idea/
+
+# Local benchmark databases, binaries, and experiment artifacts
+/artifacts/local-testing/
+
+/artifacts/live-testing/
+
+/artifacts/production-testing/
+models/snapshots/
+

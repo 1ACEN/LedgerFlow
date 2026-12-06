@@ -1,6 +1,7 @@
 // Data access for the AR Aging report with Collections & Risk Management intelligence.
 // Mirrors the /reports/ar-aging response shape from scripts/api/webhooks.py.
 import { useState, useEffect, useCallback } from 'react';
+import { apiFetch, DataStateMetadata, publishDataError, publishDataState } from '../../lib/api';
 
 export interface ArAgingRow {
   customer_id: string;
@@ -51,17 +52,17 @@ export interface ArBucket {
 }
 
 export interface CollectionEfficiency {
-  dso_days: number;
+  dso_days: number | null;
   dso_target_days: number;
   dso_status: string;
-  best_possible_dso_days: number;
-  average_days_delinquent: number;
-  cei_pct: number;
+  best_possible_dso_days: number | null;
+  average_days_delinquent: number | null;
+  cei_pct: number | null;
   cei_target_pct: number;
   cei_status: string;
   collections_realized_30d_usd: number;
   collections_target_30d_usd: number;
-  collections_realization_rate_pct: number;
+  collections_realization_rate_pct: number | null;
   bad_debt_provision_usd: number;
 }
 
@@ -89,6 +90,7 @@ export interface ArAgingResponse {
   collection_efficiency?: CollectionEfficiency;
   high_risk_accounts?: HighRiskAccount[];
   aging: ArAgingRow[];
+  data_state?: DataStateMetadata;
 }
 
 export const AR_SEVERITY = {
@@ -131,7 +133,7 @@ export function arKpis(aging: ArAgingRow[]) {
 }
 
 export async function fetchArAging(): Promise<ArAgingResponse> {
-  const r = await fetch('/reports/ar-aging');
+  const r = await apiFetch('/reports/ar-aging');
   if (!r.ok) throw new Error(`ar-aging returned ${r.status}`);
   return (await r.json()) as ArAgingResponse;
 }
@@ -156,12 +158,15 @@ export function useArAging(refreshKey?: number) {
         if (!cancelled) {
           setData(res);
           setLoading(false);
+          publishDataState(res.data_state);
         }
       })
       .catch((err: unknown) => {
         if (!cancelled) {
-          setError(err instanceof Error ? err.message : String(err));
+          const msg = err instanceof Error ? err.message : String(err);
+          setError(msg);
           setLoading(false);
+          publishDataError(msg);
         }
       });
 
@@ -271,18 +276,18 @@ function computeFallbackBuckets(aging: ArAgingRow[]): ArBucket[] {
 
 function computeFallbackEfficiency(summary?: ArSummary): CollectionEfficiency {
   return {
-    dso_days: 15.1,
+    dso_days: null,
     dso_target_days: 30.0,
-    dso_status: 'Healthy (< 30d Target)',
-    best_possible_dso_days: 2.5,
-    average_days_delinquent: 12.6,
-    cei_pct: 88.4,
+    dso_status: 'Unavailable',
+    best_possible_dso_days: null,
+    average_days_delinquent: null,
+    cei_pct: null,
     cei_target_pct: 85.0,
-    cei_status: 'Above Benchmark',
-    collections_realized_30d_usd: 592366.03,
-    collections_target_30d_usd: 550000.0,
-    collections_realization_rate_pct: 107.7,
-    bad_debt_provision_usd: summary?.bad_debt_provision_usd || 27233.41,
+    cei_status: 'Unavailable',
+    collections_realized_30d_usd: 0,
+    collections_target_30d_usd: 0,
+    collections_realization_rate_pct: null,
+    bad_debt_provision_usd: summary?.bad_debt_provision_usd ?? 0,
   };
 }
 

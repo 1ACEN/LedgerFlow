@@ -11,7 +11,7 @@ export const FraudRiskIndicatorsCard = ({ fraud }: FraudRiskIndicatorsCardProps)
   const elevatedPct = ((fraud.elevated_risk_count / totalEvaluated) * 100).toFixed(1);
   const highestPct = ((fraud.highest_risk_count / totalEvaluated) * 100).toFixed(1);
 
-  const isDisputeRateSafe = fraud.dispute_rate_bps < 90;
+  const isDisputeRateSafe = fraud.dispute_rate_bps != null && fraud.dispute_rate_bps < 90;
 
   return (
     <div className="card animate-in stagger-3" style={{ height: '100%' }}>
@@ -108,11 +108,15 @@ export const FraudRiskIndicatorsCard = ({ fraud }: FraudRiskIndicatorsCardProps)
             <div style={{ fontSize: 11, fontWeight: 600, color: 'var(--text-muted)', textTransform: 'uppercase' }}>
               Network Dispute Rate
             </div>
-            <div style={{ fontSize: 20, fontWeight: 800, color: isDisputeRateSafe ? 'var(--green)' : 'var(--red)', marginTop: 2, fontFamily: "'JetBrains Mono', monospace" }}>
-              {fraud.dispute_rate_bps} bps
+            <div style={{ fontSize: 20, fontWeight: 800, color: fraud.dispute_rate_bps == null ? 'var(--text-muted)' : isDisputeRateSafe ? 'var(--green)' : 'var(--red)', marginTop: 2, fontFamily: "'JetBrains Mono', monospace" }}>
+              {fraud.dispute_rate_bps != null ? `${fraud.dispute_rate_bps} bps` : 'Unavailable'}
             </div>
             <div style={{ fontSize: 11, color: 'var(--text-secondary)', marginTop: 2 }}>
-              {isDisputeRateSafe ? 'Safely below 90 bps threshold' : 'Exceeds network threshold'}
+              {fraud.dispute_rate_bps == null
+                ? 'No succeeded transactions'
+                : isDisputeRateSafe
+                  ? 'Safely below 90 bps threshold'
+                  : 'Exceeds network threshold'}
             </div>
           </div>
 
@@ -127,8 +131,8 @@ export const FraudRiskIndicatorsCard = ({ fraud }: FraudRiskIndicatorsCardProps)
             <div style={{ fontSize: 11, fontWeight: 600, color: 'var(--text-muted)', textTransform: 'uppercase' }}>
               Representment Win Rate
             </div>
-            <div style={{ fontSize: 20, fontWeight: 800, color: 'var(--green)', marginTop: 2, fontFamily: "'JetBrains Mono', monospace" }}>
-              {fraud.win_rate_pct}%
+            <div style={{ fontSize: 20, fontWeight: 800, color: fraud.win_rate_pct != null ? 'var(--green)' : 'var(--text-muted)', marginTop: 2, fontFamily: "'JetBrains Mono', monospace" }}>
+              {fraud.win_rate_pct != null ? `${fraud.win_rate_pct}%` : 'Unavailable'}
             </div>
             <div style={{ fontSize: 11, color: 'var(--text-secondary)', marginTop: 2 }}>
               {fraud.disputes_won_count} won vs {fraud.disputes_lost_count} lost

@@ -3,7 +3,7 @@ import type { PaymentGatewayStats } from './useOps';
 
 interface PaymentGatewayMetricsCardProps {
   gateways: PaymentGatewayStats[];
-  avgLatencyMs: number;
+  avgLatencyMs: number | null;
 }
 
 export const PaymentGatewayMetricsCard = ({
@@ -32,7 +32,7 @@ export const PaymentGatewayMetricsCard = ({
         <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11, color: 'var(--text-secondary)' }}>
           <span>Avg Latency:</span>
           <span style={{ fontWeight: 700, color: 'var(--accent)', fontFamily: "'JetBrains Mono', monospace" }}>
-            {avgLatencyMs}ms (p95)
+            {avgLatencyMs != null ? `${avgLatencyMs}ms` : 'Unavailable'}
           </span>
         </div>
       </div>
@@ -77,7 +77,9 @@ export const PaymentGatewayMetricsCard = ({
                         {gw.total_transactions.toLocaleString()}
                       </td>
                       <td style={{ textAlign: 'right', color: 'var(--accent)', fontFamily: "'JetBrains Mono', monospace" }}>
-                        {gw.avg_latency_ms}ms
+                        {(gw.p95_latency_ms ?? gw.avg_latency_ms) != null
+                          ? `${gw.p95_latency_ms ?? gw.avg_latency_ms}ms`
+                          : 'Unavailable'}
                       </td>
                       <td style={{ textAlign: 'center' }}>
                         <span

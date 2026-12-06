@@ -1,4 +1,5 @@
 import { useState, useEffect, useCallback } from 'react';
+import { apiFetch, DataStateMetadata, publishDataError, publishDataState } from '../../lib/api';
 
 export interface CashTrendPoint {
   date: string;
@@ -52,6 +53,7 @@ export interface ExecutiveReportResponse {
   ar_risk?: ArRiskInfo;
   disputes_risk?: DisputesRiskInfo;
   alerts?: ExecutiveAlert[];
+  data_state?: DataStateMetadata;
 }
 
 export interface ExecutiveKpis {
@@ -177,14 +179,17 @@ export function useExecutive(refreshKey?: number) {
     setLoading(true);
     setError(null);
     try {
-      const res = await fetch('/reports/executive');
+      const res = await apiFetch('/reports/executive');
       if (!res.ok) {
         throw new Error(`Failed to load executive report (status ${res.status})`);
       }
       const json: ExecutiveReportResponse = await res.json();
       setData(json);
+      publishDataState(json.data_state);
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Unknown error');
+      const msg = err instanceof Error ? err.message : 'Unknown error';
+      setError(msg);
+      publishDataError(msg);
     } finally {
       setLoading(false);
     }

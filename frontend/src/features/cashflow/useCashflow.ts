@@ -1,4 +1,5 @@
 import { useState, useEffect, useCallback } from 'react';
+import { apiFetch, DataStateMetadata, publishDataError, publishDataState } from '../../lib/api';
 
 export interface ForecastPoint {
   date: string;
@@ -183,10 +184,10 @@ export function computeCashflowKpis(
   };
 }
 
-export async function fetchCashflow(): Promise<CashflowResponse> {
-  const r = await fetch('/reports/cashflow');
+export async function fetchCashflow(): Promise<CashflowResponse & { data_state?: DataStateMetadata }> {
+  const r = await apiFetch('/reports/cashflow');
   if (!r.ok) throw new Error(`reports/cashflow returned ${r.status}`);
-  return (await r.json()) as CashflowResponse;
+  return (await r.json()) as CashflowResponse & { data_state?: DataStateMetadata };
 }
 
 export function useCashflow(refreshKey?: number) {
@@ -200,8 +201,11 @@ export function useCashflow(refreshKey?: number) {
     try {
       const res = await fetchCashflow();
       setData(res);
+      publishDataState(res.data_state);
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Unknown error');
+      const msg = err instanceof Error ? err.message : 'Unknown error';
+      setError(msg);
+      publishDataError(msg);
     } finally {
       setLoading(false);
     }

@@ -142,3 +142,139 @@ class TestAuthAPIEndpoints:
         )
         assert login_res.status_code == 200
         assert login_res.json()["user"]["username"] == unique_name
+        assert "token" in login_res.json()
+
+    def test_unauthenticated_protected_endpoints_rejected(self):
+        """Protected reports, manual write, model admin, and replay endpoints require valid session."""
+        for method, path in [
+            ("GET", "/api/auth/me"),
+            ("GET", "/reports/executive"),
+            ("GET", "/reports/ops"),
+            ("GET", "/reports/ar-aging"),
+            ("GET", "/transactions/recent"),
+            ("GET", "/stats/live"),
+            ("POST", "/transactions/manual"),
+            ("POST", "/api/admin/models/action"),
+            ("POST", "/api/admin/replay/trigger"),
+            ("GET", "/api/admin/audit"),
+        ]:
+            res = self.client.request(method, path)
+            assert res.status_code == 401, (
+                f"Expected 401 for {method} {path}, got {res.status_code}"
+            )
+
+    def test_server_session_me_and_logout(self):
+        """Server-issued session token validates on /api/auth/me and fails after /api/auth/logout."""
+        login_res = self.client.post("/api/auth/login", json={"username": "ops", "password": "ops"})
+        assert login_res.status_code == 200
+        token = login_res.json()["token"]
+        headers = {"Authorization": f"Bearer {token}"}
+
+        me_res = self.client.get("/api/auth/me", headers=headers)
+        assert me_res.status_code == 200
+        assert me_res.json()["user"]["username"] == "ops"
+
+        logout_res = self.client.post("/api/auth/logout", headers=headers)
+        assert logout_res.status_code == 200
+
+        me_after = self.client.get("/api/auth/me", headers=headers)
+        assert me_after.status_code == 401
+
+    def test_role_authorization_enforcement(self):
+        """Non-privileged roles cannot call unauthorized reports, writes, or admin endpoints."""
+        login_res = self.client.post(
+            "/api/auth/login", json={"username": "credit", "password": "credit"}
+        )
+        assert login_res.status_code == 200
+        credit_headers = {"Authorization": f"Bearer {login_res.json()['token']}"}
+
+        assert self.client.get("/reports/ar-aging", headers=credit_headers).status_code == 200
+        assert self.client.get("/reports/ops", headers=credit_headers).status_code == 403
+        assert (
+            self.client.post(
+                "/transactions/manual",
+                headers=credit_headers,
+                json={"amount_usd": 10.0, "type": "charge"},
+            ).status_code
+            == 403
+        )
+        assert (
+            self.client.post(
+                "/api/admin/replay/trigger",
+                headers=credit_headers,
+                json={"reason": "unauthorized"},
+            ).status_code
+            == 403
+        )
+
+    def test_privileged_role_signup_forbidden_and_admin_assignment_audited(self):
+        """Public signup cannot self-assign admin/cfo/executive; admin role assignment is audited."""
+        for priv_role in ("admin", "cfo", "executive"):
+            res = self.client.post(
+                "/api/auth/signup",
+                json={
+                    "username": f"priv_{uuid.uuid4().hex[:6]}",
+                    "password": "valid_password",
+                    "full_name": "Unauthorized Escalation",
+                    "role_id": priv_role,
+                },
+            )
+            assert res.status_code == 403
+
+        # Sign up standard user, then have admin promote them and verify audit log + session revocation
+        uname = f"prom_{uuid.uuid4().hex[:6]}"
+        su = self.client.post(
+            "/api/auth/signup",
+            json={
+                "username": uname,
+                "password": "valid_password",
+                "full_name": "Promoted Analyst",
+                "role_id": "credit",
+            },
+        )
+        assert su.status_code == 201
+        old_token = su.json()["token"]
+
+        admin_login = self.client.post(
+            "/api/auth/login", json={"username": "admin", "password": "admin"}
+        )
+        admin_headers = {"Authorization": f"Bearer {admin_login.json()['token']}"}
+
+        assign_res = self.client.post(
+            "/api/admin/users/role",
+            headers=admin_headers,
+            json={"username": uname, "role_id": "cfo"},
+        )
+        assert assign_res.status_code == 200
+        assert assign_res.json()["user"]["roleId"] == "cfo"
+
+        # Old token must be revoked on role change
+        assert (
+            self.client.get(
+                "/api/auth/me", headers={"Authorization": f"Bearer {old_token}"}
+            ).status_code
+            == 401
+        )
+
+        # Admin audit log records role assignment
+        audit_res = self.client.get("/api/admin/audit", headers=admin_headers)
+        assert audit_res.status_code == 200
+        actions = audit_res.json()["actions"]
+        assert any(
+            a["action_type"] == "role_assignment" and a["target_resource"] == f"user:{uname}"
+            for a in actions
+        )
+
+    def test_demo_credentials_gated_in_production(self, pg_conn, monkeypatch):
+        """Production config disables default demo credential seeding and hides demo flag."""
+        monkeypatch.setenv("LEDGERFLOW_ENV", "production")
+        monkeypatch.delenv("ENABLE_DEMO_CREDENTIALS", raising=False)
+        from scripts.api.auth_db import init_users_table as init_fn
+
+        pg_conn.execute("DELETE FROM users")
+        init_fn(pg_conn)
+        assert pg_conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0
+
+        roles_res = self.client.get("/api/auth/roles")
+        assert roles_res.status_code == 200
+        assert roles_res.json()["demo_credentials_enabled"] is False

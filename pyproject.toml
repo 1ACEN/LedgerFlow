@@ -59,9 +59,19 @@ dev = [
     "mypy>=1.9",
     "pre-commit>=3.6",
     "sqlfluff>=3.0",
-    "ipykernel>=6.29",
-    "jupyter>=1.0",
+    "httpx>=0.28",
 ]
+dl = [
+    "torch>=2.3,<3.0",
+]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cpu" }
 
 [tool.ruff]
 target-version = "py311"

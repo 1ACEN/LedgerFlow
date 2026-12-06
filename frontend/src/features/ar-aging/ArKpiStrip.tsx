@@ -112,11 +112,17 @@ export default function ArKpiStrip({ summary, efficiency }: Props) {
             </span>
           </div>
           <div className="metric-value" style={{ color: '#10b981', fontSize: 26 }}>
-            {efficiency.dso_days} <span style={{ fontSize: 15, fontWeight: 500, color: 'var(--text-secondary)' }}>days</span>
+            {efficiency.dso_days != null ? (
+              <>
+                {efficiency.dso_days} <span style={{ fontSize: 15, fontWeight: 500, color: 'var(--text-secondary)' }}>days</span>
+              </>
+            ) : (
+              <span style={{ fontSize: 16, color: 'var(--text-muted)' }}>Unavailable</span>
+            )}
           </div>
           <div className="metric-sub" style={{ marginTop: 6, display: 'flex', justifyContent: 'space-between' }}>
-            <span>Best Possible: {efficiency.best_possible_dso_days}d</span>
-            <span style={{ color: 'var(--yellow)' }}>ADD: {efficiency.average_days_delinquent}d</span>
+            <span>Best Possible: {efficiency.best_possible_dso_days != null ? `${efficiency.best_possible_dso_days}d` : '—'}</span>
+            <span style={{ color: 'var(--yellow)' }}>ADD: {efficiency.average_days_delinquent != null ? `${efficiency.average_days_delinquent}d` : '—'}</span>
           </div>
         </div>
 
@@ -139,11 +145,13 @@ export default function ArKpiStrip({ summary, efficiency }: Props) {
             </span>
           </div>
           <div className="metric-value" style={{ color: 'var(--accent)', fontSize: 26 }}>
-            {efficiency.cei_pct}%
+            {efficiency.cei_pct != null ? `${efficiency.cei_pct}%` : 'Unavailable'}
           </div>
           <div className="metric-sub" style={{ marginTop: 6, display: 'flex', justifyContent: 'space-between' }}>
             <span>Realized (30d): {fmt_usd(efficiency.collections_realized_30d_usd)}</span>
-            <span style={{ color: '#10b981' }}>{efficiency.collections_realization_rate_pct}% of goal</span>
+            <span style={{ color: '#10b981' }}>
+              {efficiency.collections_realization_rate_pct != null ? `${efficiency.collections_realization_rate_pct}% of goal` : '—'}
+            </span>
           </div>
         </div>
 

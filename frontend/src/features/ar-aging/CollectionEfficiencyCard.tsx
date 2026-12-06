@@ -52,7 +52,9 @@ export default function CollectionEfficiencyCard({ efficiency }: Props) {
           </div>
 
           <div style={{ display: 'flex', alignItems: 'baseline', gap: 8, marginBottom: 12 }}>
-            <span style={{ fontSize: 28, fontWeight: 800, color: '#10b981' }}>{efficiency.dso_days}</span>
+            <span style={{ fontSize: 28, fontWeight: 800, color: '#10b981' }}>
+              {efficiency.dso_days != null ? efficiency.dso_days : '—'}
+            </span>
             <span style={{ fontSize: 13, color: 'var(--text-secondary)' }}>Days Actual DSO</span>
             <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>/ 30d Goal</span>
           </div>
@@ -62,30 +64,36 @@ export default function CollectionEfficiencyCard({ efficiency }: Props) {
             <div>
               <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 3 }}>
                 <span style={{ color: 'var(--text-secondary)' }}>Actual DSO:</span>
-                <span style={{ fontWeight: 600, color: '#10b981' }}>{efficiency.dso_days} days</span>
+                <span style={{ fontWeight: 600, color: '#10b981' }}>
+                  {efficiency.dso_days != null ? `${efficiency.dso_days} days` : 'Unavailable'}
+                </span>
               </div>
               <div style={{ height: 6, background: 'var(--track-bg)', borderRadius: 3, overflow: 'hidden' }}>
-                <div style={{ width: `${Math.min(100, (efficiency.dso_days / 45) * 100)}%`, height: '100%', background: '#10b981' }} />
+                <div style={{ width: `${Math.min(100, ((efficiency.dso_days ?? 0) / 45) * 100)}%`, height: '100%', background: '#10b981' }} />
               </div>
             </div>
 
             <div>
               <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 3 }}>
                 <span style={{ color: 'var(--text-secondary)' }}>Best Possible DSO (BPDSO):</span>
-                <span style={{ fontWeight: 600, color: 'var(--accent)' }}>{efficiency.best_possible_dso_days} days</span>
+                <span style={{ fontWeight: 600, color: 'var(--accent)' }}>
+                  {efficiency.best_possible_dso_days != null ? `${efficiency.best_possible_dso_days} days` : 'Unavailable'}
+                </span>
               </div>
               <div style={{ height: 6, background: 'var(--track-bg)', borderRadius: 3, overflow: 'hidden' }}>
-                <div style={{ width: `${Math.min(100, (efficiency.best_possible_dso_days / 45) * 100)}%`, height: '100%', background: 'var(--accent)' }} />
+                <div style={{ width: `${Math.min(100, ((efficiency.best_possible_dso_days ?? 0) / 45) * 100)}%`, height: '100%', background: 'var(--accent)' }} />
               </div>
             </div>
 
             <div>
               <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 3 }}>
                 <span style={{ color: 'var(--text-secondary)' }}>Average Days Delinquent (ADD):</span>
-                <span style={{ fontWeight: 600, color: '#f59e0b' }}>{efficiency.average_days_delinquent} days</span>
+                <span style={{ fontWeight: 600, color: '#f59e0b' }}>
+                  {efficiency.average_days_delinquent != null ? `${efficiency.average_days_delinquent} days` : 'Unavailable'}
+                </span>
               </div>
               <div style={{ height: 6, background: 'var(--track-bg)', borderRadius: 3, overflow: 'hidden' }}>
-                <div style={{ width: `${Math.min(100, (efficiency.average_days_delinquent / 45) * 100)}%`, height: '100%', background: '#f59e0b' }} />
+                <div style={{ width: `${Math.min(100, ((efficiency.average_days_delinquent ?? 0) / 45) * 100)}%`, height: '100%', background: '#f59e0b' }} />
               </div>
             </div>
           </div>
@@ -108,8 +116,10 @@ export default function CollectionEfficiencyCard({ efficiency }: Props) {
           </div>
 
           <div style={{ display: 'flex', alignItems: 'baseline', gap: 8, marginBottom: 12 }}>
-            <span style={{ fontSize: 28, fontWeight: 800, color: 'var(--accent)' }}>{efficiency.cei_pct}%</span>
-            <span style={{ fontSize: 13, color: '#10b981', fontWeight: 600 }}>+3.4% vs Industry Baseline</span>
+            <span style={{ fontSize: 28, fontWeight: 800, color: 'var(--accent)' }}>
+              {efficiency.cei_pct != null ? `${efficiency.cei_pct}%` : 'Unavailable'}
+            </span>
+            <span style={{ fontSize: 13, color: 'var(--text-secondary)', fontWeight: 600 }}>{efficiency.cei_status}</span>
           </div>
 
           {/* Realized Cash vs Goal */}
@@ -121,10 +131,12 @@ export default function CollectionEfficiencyCard({ efficiency }: Props) {
               </div>
               <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 6 }}>
                 <span style={{ color: 'var(--text-muted)' }}>Monthly Target ({fmt_usd(efficiency.collections_target_30d_usd)}):</span>
-                <span style={{ color: 'var(--accent)', fontWeight: 600 }}>{efficiency.collections_realization_rate_pct}%</span>
+                <span style={{ color: 'var(--accent)', fontWeight: 600 }}>
+                  {efficiency.collections_realization_rate_pct != null ? `${efficiency.collections_realization_rate_pct}%` : '—'}
+                </span>
               </div>
               <div style={{ height: 6, background: 'var(--track-bg)', borderRadius: 3, overflow: 'hidden' }}>
-                <div style={{ width: `${Math.min(100, efficiency.collections_realization_rate_pct)}%`, height: '100%', background: '#10b981' }} />
+                <div style={{ width: `${Math.min(100, efficiency.collections_realization_rate_pct ?? 0)}%`, height: '100%', background: '#10b981' }} />
               </div>
             </div>
 

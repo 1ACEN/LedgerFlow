@@ -12,6 +12,7 @@ export interface ChartClickInfo {
 interface Props {
   config: ChartConfiguration;
   onElementClick?: (info: ChartClickInfo) => void;
+  ariaLabel?: string;
 }
 
 function applyThemeToConfig(
@@ -109,10 +110,13 @@ function applyThemeToConfig(
   };
 }
 
-export default function ChartBox({ config, onElementClick }: Props) {
+export default function ChartBox({ config, onElementClick, ariaLabel }: Props) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const chartRef = useRef<Chart | null>(null);
   const { theme, chartColors } = useTheme();
+  const computedAriaLabel =
+    ariaLabel ||
+    `${config.type || 'chart'} visualization: ${(config.data?.datasets || []).map((d) => d.label).filter(Boolean).join(', ') || 'financial telemetry'}`;
 
   const themedConfig = useMemo(
     () => applyThemeToConfig(config, theme, chartColors, onElementClick),
@@ -145,7 +149,7 @@ export default function ChartBox({ config, onElementClick }: Props) {
 
   return (
     <div className="chart-box">
-      <canvas ref={canvasRef} />
+      <canvas ref={canvasRef} role="img" aria-label={computedAriaLabel} />
     </div>
   );
 }

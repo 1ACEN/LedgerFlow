@@ -53,7 +53,7 @@ export const OpsKpiStrip = ({ kpis, loading }: OpsKpiStripProps) => {
               margin: '3px 0',
             }}
           >
-            {kpis.systemHealthScore} / 100
+            {kpis.systemHealthScore != null ? `${kpis.systemHealthScore} / 100` : 'Unavailable'}
           </div>
           <div className="metric-sub" style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11.5 }}>
             <span style={{ color: 'var(--text-muted)' }}>AI Anomaly Engine</span>
@@ -100,7 +100,7 @@ export const OpsKpiStrip = ({ kpis, loading }: OpsKpiStripProps) => {
               Total Processed Volume
             </span>
             <span className="badge-pill high" style={{ fontSize: 10 }}>
-              ~{kpis.throughputTps} TPS
+              {kpis.throughputTps != null ? `~${kpis.throughputTps} TPS` : 'TPS Unavailable'}
             </span>
           </div>
           <div
@@ -130,7 +130,7 @@ export const OpsKpiStrip = ({ kpis, loading }: OpsKpiStripProps) => {
               AI Predicted Recovery
             </span>
             <span className="badge-pill high" style={{ fontSize: 10 }}>
-              {kpis.automatedRecoveryRatePct}% Win Rate
+              {kpis.automatedRecoveryRatePct != null ? `${kpis.automatedRecoveryRatePct}% Win Rate` : 'Unavailable'}
             </span>
           </div>
           <div
@@ -160,7 +160,7 @@ export const OpsKpiStrip = ({ kpis, loading }: OpsKpiStripProps) => {
               Dispute Exposure
             </span>
             <span className="badge-pill med" style={{ fontSize: 10 }}>
-              {kpis.disputeRateBps} bps
+              {kpis.disputeRateBps != null ? `${kpis.disputeRateBps} bps` : 'Unavailable'}
             </span>
           </div>
           <div
@@ -178,7 +178,7 @@ export const OpsKpiStrip = ({ kpis, loading }: OpsKpiStripProps) => {
           <div className="metric-sub" style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11.5 }}>
             <span style={{ color: 'var(--text-muted)' }}>{kpis.activeDisputesCount} under review</span>
             <span style={{ color: 'var(--green)', fontWeight: 600 }}>
-              {kpis.disputeWinRatePct}% won
+              {kpis.disputeWinRatePct != null ? `${kpis.disputeWinRatePct}% won` : 'Win rate unavailable'}
             </span>
           </div>
         </div>
@@ -187,9 +187,9 @@ export const OpsKpiStrip = ({ kpis, loading }: OpsKpiStripProps) => {
       {/* AI Operations Console Telemetry Strip */}
       <div className="telemetry-strip">
         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-          <span style={{ color: 'var(--text-muted)' }}>Workflow Automation:</span>
+          <span style={{ color: 'var(--text-muted)' }}>Retry Suppression:</span>
           <span style={{ fontWeight: 700, color: 'var(--green)', fontFamily: "'JetBrains Mono', monospace" }}>
-            {kpis.manualReductionPct}% Auto-Resolved
+            {kpis.manualReductionPct != null ? `${kpis.manualReductionPct}% Suppressed` : 'Unavailable'}
           </span>
         </div>
 
@@ -203,14 +203,18 @@ export const OpsKpiStrip = ({ kpis, loading }: OpsKpiStripProps) => {
         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
           <span style={{ color: 'var(--text-muted)' }}>Gateway Latency:</span>
           <span style={{ fontWeight: 600, color: 'var(--accent)', fontFamily: "'JetBrains Mono', monospace" }}>
-            114ms (p95)
+            {kpis.avgGatewayLatencyMs != null ? `${kpis.avgGatewayLatencyMs}ms avg` : 'Unavailable'}
           </span>
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
           <span style={{ color: 'var(--text-muted)' }}>Network Threshold:</span>
           <span style={{ color: 'var(--green)', fontWeight: 600 }}>
-            {kpis.disputeRateBps < 90 ? 'Healthy (<90 bps)' : 'Elevated'}
+            {kpis.disputeRateBps == null
+              ? 'Unavailable'
+              : kpis.disputeRateBps < 90
+                ? 'Healthy (<90 bps)'
+                : 'Elevated'}
           </span>
         </div>
 

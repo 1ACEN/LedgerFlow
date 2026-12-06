@@ -321,7 +321,7 @@ def main():
 
     # Write decline predictions to ml.decline_predictions using aligned inference
     try:
-        count = score_and_record_predictions(conn, model_bundle, limit=100)
+        count = score_and_record_predictions(conn, model_bundle, limit=2000)
         console.log(
             f"[green][OK][/green] Scored and wrote {count} predictions to ml.decline_predictions"
         )
@@ -335,7 +335,7 @@ def main():
 def score_and_record_predictions(
     conn: Any,
     model_bundle: dict,
-    limit: int = 100,
+    limit: int = 2000,
 ) -> int:
     """Score recent unrecovered declines and record into ml.decline_predictions."""
     model = model_bundle["model"]

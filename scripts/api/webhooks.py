@@ -21,12 +21,13 @@ import os
 import random
 import threading
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
+from typing import Any
 
 import stripe
 from dotenv import load_dotenv
-from fastapi import BackgroundTasks, FastAPI, Header, HTTPException, Request
+from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
@@ -34,16 +35,48 @@ from pydantic import BaseModel, Field
 from rich.console import Console
 
 from scripts.api.auth_db import (
+    assign_user_role,
     authenticate_user,
+    create_session,
     init_users_table,
+    is_demo_auth_enabled,
+    record_admin_action,
     register_user,
+    revoke_session,
+    validate_session,
 )
+from scripts.api.ml_router import build_ml_router
 from scripts.db.connection import close_pools, get_conn
+from scripts.db.reconciliation import (
+    ConflictError,
+    confirm_settlement_match,
+    correct_settlement_match,
+    create_candidate_match,
+    get_reconciliation_overview,
+    post_journal_entry,
+    reverse_journal_entry,
+)
 from scripts.ingestion.common import (
     _date_fields,
     normalize_plaid_transaction,
     normalize_stripe_event,
     upsert_transactions,
+)
+from scripts.ingestion.inbox import (
+    enqueue_event,
+    process_inbox_batch,
+    process_inbox_event,
+    purge_expired_payloads,
+    recompute_full_rebuild,
+    recompute_incremental,
+    replay_inbox_window,
+)
+from scripts.utils.currency import (
+    get_minor_unit_exponent,
+    minor_to_usd,
+    resolve_fx_rate,
+    to_minor_units,
+    validate_currency,
 )
 
 load_dotenv()
@@ -99,7 +132,12 @@ class PlaidWebhook(BaseModel):
 class ManualTransaction(BaseModel):
     """Schema for manual / live transaction entry."""
 
-    amount_usd: float = Field(..., gt=0, description="Transaction amount in USD (e.g. 149.99)")
+    amount_usd: float | None = Field(
+        default=None, gt=0, description="Amount in major units (legacy alias)"
+    )
+    amount: float | None = Field(
+        default=None, gt=0, description="Amount in source currency major units"
+    )
     type: str = Field(
         default="charge",
         description="charge | refund | payout | fee | transfer | invoice_payment",
@@ -128,6 +166,145 @@ class SignupRequest(BaseModel):
     password: str
     full_name: str
     role_id: str = "ops"
+
+
+class RoleAssignRequest(BaseModel):
+    username: str
+    role_id: str
+
+
+class CandidateMatchRequest(BaseModel):
+    payout_transaction_id: str
+    settlement_reference: str
+    expected_amount_minor: int = Field(..., gt=0)
+    matched_amount_minor: int = Field(..., gt=0)
+    currency: str = Field(default="USD", max_length=3)
+    allocation_mode: str = Field(default="single")
+    ambiguity_reason: str | None = None
+    notes: str | None = None
+
+
+class ConfirmMatchRequest(BaseModel):
+    match_id: str
+    allocations: list[dict[str, Any]] | None = None
+    notes: str | None = None
+
+
+class CorrectMatchRequest(BaseModel):
+    existing_match_id: str
+    new_settlement_reference: str
+    new_matched_amount_minor: int = Field(..., gt=0)
+    reason: str
+
+
+class JournalLineInput(BaseModel):
+    account_code: str
+    side: str
+    amount_minor: int = Field(..., gt=0)
+
+
+class PostJournalRequest(BaseModel):
+    description: str
+    currency: str = Field(default="USD", max_length=3)
+    entry_date: date | None = None
+    reference_txn_id: str | None = None
+    lines: list[JournalLineInput]
+
+
+class ReverseJournalRequest(BaseModel):
+    reason: str
+
+
+class AdminActionTriggerRequest(BaseModel):
+    target: str | None = None
+    reason: str = "manual_admin_trigger"
+    params: dict[str, Any] = Field(default_factory=dict)
+
+
+class ReplayRequest(BaseModel):
+    provider: str | None = None
+    window_start: datetime | None = None
+    window_end: datetime | None = None
+    max_events: int = Field(default=500, ge=1, le=5000)
+    include_processed: bool = True
+    reason: str = "manual_bounded_replay"
+
+
+SESSION_COOKIE_NAME = "lf_session"
+
+
+def _extract_token(request: Request) -> str | None:
+    auth_header = request.headers.get("Authorization") or ""
+    if auth_header.lower().startswith("bearer "):
+        return auth_header[7:].strip()
+    cookie_tok = request.cookies.get(SESSION_COOKIE_NAME)
+    return cookie_tok.strip() if cookie_tok else None
+
+
+def get_current_user(request: Request) -> dict[str, Any]:
+    """Validate server-side session token from Bearer header or HttpOnly cookie."""
+    token = _extract_token(request)
+    if not token:
+        raise HTTPException(status_code=401, detail="Authentication required")
+    with get_conn(DATABASE_URL) as conn:
+        init_users_table(conn)
+        user = validate_session(conn, token)
+    if not user:
+        raise HTTPException(status_code=401, detail="Invalid or expired session")
+    return user
+
+
+def require_roles(*allowed_roles: str):
+    """Enforce server-validated role membership on protected endpoints."""
+
+    def _checker(current_user: dict[str, Any] = Depends(get_current_user)) -> dict[str, Any]:
+        if current_user["roleId"] not in allowed_roles:
+            raise HTTPException(
+                status_code=403,
+                detail=f"Role '{current_user['roleId']}' is not authorized for this operation",
+            )
+        return current_user
+
+    return _checker
+
+
+app.include_router(build_ml_router(lambda: DATABASE_URL, require_roles))
+
+
+def _build_data_state(
+    conn: Any,
+    *,
+    unavailable_fields: list[str] | None = None,
+    stale_fields: list[str] | None = None,
+    provenance_notes: list[str] | None = None,
+) -> dict[str, Any]:
+    """Return honest freshness and availability metadata for report payloads."""
+    row = conn.execute(
+        "SELECT COUNT(*), MAX(occurred_at), MAX(ingested_at) FROM transactions"
+    ).fetchone()
+    total = int(row[0] or 0) if row else 0
+    latest_occurred = row[1].isoformat() if row and row[1] else None
+    latest_ingested = row[2].isoformat() if row and row[2] else None
+    unavail = list(unavailable_fields or [])
+    stale = list(stale_fields or [])
+
+    if total == 0:
+        status = "empty"
+    elif unavail or stale:
+        status = "partial"
+    else:
+        status = "fresh"
+
+    return {
+        "status": status,
+        "retrieved_at": datetime.now(UTC).isoformat(),
+        "latest_source_event_at": latest_occurred,
+        "latest_ingested_at": latest_ingested,
+        "total_source_transactions": total,
+        "unavailable_fields": unavail,
+        "stale_fields": stale,
+        "provenance_notes": list(provenance_notes or []),
+    }
 
 
 # =============================================================================
@@ -350,6 +527,9 @@ def _build_demo_transaction() -> dict:
         "is_recurring": random.random() < 0.3,
         "description": desc,
         "metadata_json": f'{{"demo": true, "product_line": "{product_line}"}}',
+        "fx_rate_source": "base_usd",
+        "fx_rate_date": now.date(),
+        "provenance": "simulated",
         "ingested_at": now,
         "batch_id": f"demo_{now.strftime('%Y%m%d_%H%M%S')}",
     }
@@ -407,43 +587,98 @@ app.mount(
 
 
 @app.post("/api/auth/login")
-def api_login(payload: LoginRequest):
-    """Authenticate a user against the PostgreSQL users database."""
+def api_login(payload: LoginRequest, response: Response):
+    """Authenticate a user and create a server-validated session."""
     with get_conn(DATABASE_URL) as conn:
         init_users_table(conn)
         user = authenticate_user(conn, payload.username, payload.password)
+        if not user:
+            raise HTTPException(
+                status_code=401,
+                detail="Invalid username or password. Please verify your credentials or register a new account.",
+            )
+        token, session_meta = create_session(conn, user)
 
-    if not user:
-        raise HTTPException(
-            status_code=401,
-            detail="Invalid username or password. Please verify your credentials or register a new account.",
-        )
-    return {"status": "success", "user": user}
+    response.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=token,
+        httponly=True,
+        samesite="lax",
+        max_age=86400,
+    )
+    return {
+        "status": "success",
+        "user": user,
+        "token": token,
+        "session": session_meta,
+        "demo_credentials_enabled": is_demo_auth_enabled(),
+    }
 
 
 @app.post("/api/auth/signup", status_code=201)
-def api_signup(payload: SignupRequest):
-    """Register a new user in PostgreSQL users database."""
+def api_signup(payload: SignupRequest, request: Request, response: Response):
+    """Register a new user; privileged role assignment requires an authenticated admin session."""
+    token_in = _extract_token(request)
+    allow_privileged = False
     with get_conn(DATABASE_URL) as conn:
         init_users_table(conn)
+        if token_in:
+            actor = validate_session(conn, token_in)
+            if actor and actor.get("roleId") == "admin":
+                allow_privileged = True
+
         user, error = register_user(
             conn,
             username=payload.username,
             password=payload.password,
             full_name=payload.full_name,
             role_id=payload.role_id,
+            allow_privileged=allow_privileged,
         )
+        if error:
+            status_code = 403 if "forbidden" in error.lower() else 400
+            raise HTTPException(status_code=status_code, detail=error)
 
-    if error:
-        raise HTTPException(status_code=400, detail=error)
+        assert user is not None
+        token, session_meta = create_session(conn, user)
 
-    return {"status": "success", "user": user}
+    response.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=token,
+        httponly=True,
+        samesite="lax",
+        max_age=86400,
+    )
+    return {
+        "status": "success",
+        "user": user,
+        "token": token,
+        "session": session_meta,
+    }
+
+
+@app.post("/api/auth/logout")
+def api_logout(request: Request, response: Response):
+    """Revoke current server session and clear cookie."""
+    token = _extract_token(request)
+    if token:
+        with get_conn(DATABASE_URL) as conn:
+            revoke_session(conn, token)
+    response.delete_cookie(SESSION_COOKIE_NAME)
+    return {"status": "logged_out"}
+
+
+@app.get("/api/auth/me")
+def api_me(current_user: dict[str, Any] = Depends(get_current_user)):
+    """Return the authenticated user validated by server session."""
+    return {"user": current_user}
 
 
 @app.get("/api/auth/roles")
 def api_get_roles():
-    """Return available roles and permission metadata for registration."""
+    """Return available roles, permission metadata, and dev demo-auth configuration flag."""
     return {
+        "demo_credentials_enabled": is_demo_auth_enabled(),
         "roles": [
             {
                 "id": "admin",
@@ -451,6 +686,7 @@ def api_get_roles():
                 "badge": "Super Admin",
                 "color": "#38bdf8",
                 "pagesCount": 6,
+                "privileged": True,
                 "description": "Unrestricted full access across all financial, ops, credit, and audit systems",
             },
             {
@@ -459,6 +695,7 @@ def api_get_roles():
                 "badge": "Executive",
                 "color": "#a855f7",
                 "pagesCount": 4,
+                "privileged": True,
                 "description": "High-level summary, burn rate, runway, executive briefings, and board decks",
             },
             {
@@ -467,6 +704,7 @@ def api_get_roles():
                 "badge": "CFO / Treasury",
                 "color": "#3b82f6",
                 "pagesCount": 4,
+                "privileged": True,
                 "description": "Cash position, 13-week runway forecast, working capital, and treasury operations",
             },
             {
@@ -475,6 +713,7 @@ def api_get_roles():
                 "badge": "Fintech Ops",
                 "color": "#10b981",
                 "pagesCount": 3,
+                "privileged": False,
                 "description": "Revenue stream breakdown, real-time live transaction feed, and settlement metrics",
             },
             {
@@ -483,10 +722,228 @@ def api_get_roles():
                 "badge": "Credit & Risk",
                 "color": "#f59e0b",
                 "pagesCount": 2,
+                "privileged": False,
                 "description": "AR aging buckets, DSO trajectory, high-exposure counterparty risk monitoring",
             },
+        ],
+    }
+
+
+@app.post("/api/admin/users/role")
+def api_assign_role(
+    payload: RoleAssignRequest,
+    actor: dict[str, Any] = Depends(require_roles("admin")),
+):
+    """Admin-only role assignment with session revocation and audit logging."""
+    with get_conn(DATABASE_URL) as conn:
+        updated, err = assign_user_role(conn, payload.username, payload.role_id, actor)
+    if err:
+        raise HTTPException(status_code=400, detail=err)
+    return {"status": "updated", "user": updated}
+
+
+@app.get("/api/admin/audit")
+def api_get_audit(
+    limit: int = 50,
+    _actor: dict[str, Any] = Depends(require_roles("admin")),
+):
+    """List recent administrative audit records."""
+    with get_conn(DATABASE_URL) as conn:
+        rows = conn.execute(
+            """
+            SELECT action_id, actor_username, actor_role, action_type, target_resource, details_json, created_at
+            FROM audit.admin_actions
+            ORDER BY created_at DESC
+            LIMIT %s
+            """,
+            [limit],
+        ).fetchall()
+    return {
+        "actions": [
+            {
+                "action_id": r[0],
+                "actor_username": r[1],
+                "actor_role": r[2],
+                "action_type": r[3],
+                "target_resource": r[4],
+                "details": r[5],
+                "created_at": r[6].isoformat() if r[6] else None,
+            }
+            for r in rows
         ]
     }
+
+
+@app.post("/api/admin/models/action")
+def api_admin_model_action(
+    payload: AdminActionTriggerRequest,
+    actor: dict[str, Any] = Depends(require_roles("admin")),
+):
+    """Protected model administration hook that records administrative actions."""
+    with get_conn(DATABASE_URL) as conn:
+        action_id = record_admin_action(
+            conn,
+            actor_username=actor["username"],
+            actor_role=actor["roleId"],
+            action_type="model_admin",
+            target_resource=payload.target or "ml.model_registry",
+            details={"reason": payload.reason, "params": payload.params},
+        )
+    return {"status": "recorded", "action_id": action_id}
+
+
+@app.post("/api/admin/replay/trigger")
+def api_admin_replay_trigger(
+    payload: ReplayRequest,
+    actor: dict[str, Any] = Depends(require_roles("admin")),
+):
+    """Execute a bounded, audited replay over event_inbox."""
+    try:
+        with get_conn(DATABASE_URL) as conn:
+            res = replay_inbox_window(
+                conn,
+                actor_username=actor["username"],
+                actor_role=actor["roleId"],
+                provider=payload.provider,
+                window_start=payload.window_start,
+                window_end=payload.window_end,
+                max_events=payload.max_events,
+                include_processed=payload.include_processed,
+            )
+        return res
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e)) from e
+
+
+@app.get("/api/ingestion/inbox")
+def api_get_inbox_status(
+    _actor: dict[str, Any] = Depends(require_roles("admin", "ops")),
+):
+    """Return event inbox state counts, checkpoints, quarantined events, and recent replay runs."""
+    with get_conn(DATABASE_URL) as conn:
+        state_rows = conn.execute(
+            "SELECT processing_state, COUNT(*) FROM event_inbox GROUP BY processing_state"
+        ).fetchall()
+        checkpoints = conn.execute(
+            "SELECT checkpoint_name, last_checkpoint_seq, last_event_time, updated_at FROM ingestion_checkpoints ORDER BY checkpoint_name"
+        ).fetchall()
+        quarantined = conn.execute(
+            """
+            SELECT inbox_id, provider, provider_event_id, attempt_count, failure_details, quarantined_at
+            FROM event_inbox
+            WHERE processing_state = 'quarantined'
+            ORDER BY quarantined_at DESC
+            LIMIT 20
+            """
+        ).fetchall()
+        replays = conn.execute(
+            """
+            SELECT replay_id, requested_by, provider, max_events, events_scanned,
+                   events_replayed, events_skipped_idempotent, status, started_at, completed_at
+            FROM replay_runs
+            ORDER BY started_at DESC
+            LIMIT 10
+            """
+        ).fetchall()
+    return {
+        "counts_by_state": {r[0]: int(r[1]) for r in state_rows},
+        "checkpoints": [
+            {
+                "name": r[0],
+                "last_checkpoint_seq": int(r[1]),
+                "last_event_time": r[2].isoformat() if r[2] else None,
+                "updated_at": r[3].isoformat() if r[3] else None,
+            }
+            for r in checkpoints
+        ],
+        "quarantined": [
+            {
+                "inbox_id": r[0],
+                "provider": r[1],
+                "provider_event_id": r[2],
+                "attempt_count": int(r[3]),
+                "failure_details": r[4],
+                "quarantined_at": r[5].isoformat() if r[5] else None,
+            }
+            for r in quarantined
+        ],
+        "recent_replays": [
+            {
+                "replay_id": r[0],
+                "requested_by": r[1],
+                "provider": r[2],
+                "max_events": int(r[3]),
+                "events_scanned": int(r[4]),
+                "events_replayed": int(r[5]),
+                "events_skipped_idempotent": int(r[6]),
+                "status": r[7],
+                "started_at": r[8].isoformat() if r[8] else None,
+                "completed_at": r[9].isoformat() if r[9] else None,
+            }
+            for r in replays
+        ],
+    }
+
+
+@app.post("/api/ingestion/process")
+def api_process_inbox(
+    limit: int = 100,
+    actor: dict[str, Any] = Depends(require_roles("admin")),
+):
+    """Drain pending/retryable inbox events and run incremental balance propagation."""
+    with get_conn(DATABASE_URL) as conn:
+        batch_res = process_inbox_batch(conn, limit=limit, stripe_account_id=STRIPE_ACCOUNT_ID)
+        recomp = recompute_incremental(conn)
+        record_admin_action(
+            conn,
+            actor_username=actor["username"],
+            actor_role=actor["roleId"],
+            action_type="inbox_process_batch",
+            target_resource="event_inbox",
+            details={
+                "processed": batch_res["processed"],
+                "failed": batch_res["failed"],
+                "quarantined": batch_res["quarantined"],
+            },
+        )
+    return {"batch": batch_res, "recompute": recomp}
+
+
+@app.post("/api/admin/recompute/compare")
+def api_compare_recompute(
+    actor: dict[str, Any] = Depends(require_roles("admin")),
+):
+    """Benchmark incremental recomputation vs full rebuild of daily cash summary."""
+    with get_conn(DATABASE_URL) as conn:
+        inc_stats = recompute_incremental(conn)
+        full_stats = recompute_full_rebuild(conn)
+        record_admin_action(
+            conn,
+            actor_username=actor["username"],
+            actor_role=actor["roleId"],
+            action_type="recompute_benchmark",
+            target_resource="analytics.daily_cash_summary",
+            details={"incremental": inc_stats, "full_rebuild": full_stats},
+        )
+    return {"incremental": inc_stats, "full_rebuild": full_stats}
+
+
+@app.post("/api/admin/inbox/purge")
+def api_purge_inbox(
+    actor: dict[str, Any] = Depends(require_roles("admin")),
+):
+    """Purge expired event bodies according to retention policy while keeping audit hashes."""
+    with get_conn(DATABASE_URL) as conn:
+        purged = purge_expired_payloads(conn)
+        record_admin_action(
+            conn,
+            actor_username=actor["username"],
+            actor_role=actor["roleId"],
+            action_type="inbox_payload_purge",
+            target_resource="event_inbox",
+            details={"purged_count": purged},
+        )
+    return {"purged_count": purged}
 
 
 # =============================================================================
@@ -495,28 +952,48 @@ def api_get_roles():
 
 
 @app.post("/transactions/manual", status_code=201)
-async def create_manual_transaction(body: ManualTransaction):
+async def create_manual_transaction(
+    body: ManualTransaction,
+    actor: dict[str, Any] = Depends(require_roles("admin", "ops", "cfo")),
+):
     """
-    Insert a single transaction directly — no Stripe/Plaid needed.
-    Used by the live input UI and for testing.
+    Insert a single transaction directly with currency validation, minor-unit
+    precision, dated FX lookup, and role authorization.
     """
-    amount_cents = int(round(body.amount_usd * 100))
+    major_amount = body.amount if body.amount is not None else body.amount_usd
+    if major_amount is None or major_amount <= 0:
+        raise HTTPException(status_code=422, detail="A positive amount or amount_usd is required")
+
+    try:
+        currency = validate_currency(body.currency)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e)) from e
+
     now = datetime.now(UTC)
+    try:
+        with get_conn(DATABASE_URL) as conn:
+            fx_rate, fx_source, fx_date = resolve_fx_rate(conn, currency, now.date())
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e)) from e
 
-    fee_amount = 0
+    amount_minor = to_minor_units(major_amount, currency)
+    exp = get_minor_unit_exponent(currency)
+    fixed_fee_minor = 30 if exp == 2 else 0
+
+    fee_minor = 0
     if body.type == "charge" and body.status == "succeeded":
-        fee_amount = int(amount_cents * 0.029 + 30)
+        fee_minor = int(amount_minor * 0.029 + fixed_fee_minor)
     elif body.type == "refund":
-        fee_amount = -int(amount_cents * 0.029)
+        fee_minor = -int(amount_minor * 0.029)
 
-    # Net amount: negative for outflows (payout, refund, fee)
     if body.type in ("refund", "payout", "fee"):
-        net_amount = -amount_cents
+        net_minor = -amount_minor
     elif body.type == "charge" and body.status == "succeeded":
-        net_amount = amount_cents - fee_amount
+        net_minor = amount_minor - fee_minor
     else:
-        net_amount = amount_cents
+        net_minor = amount_minor
 
+    amount_usd_val = float(minor_to_usd(amount_minor, currency, fx_rate))
     txn_id = f"manual_{uuid.uuid4().hex[:16]}"
     row = {
         "transaction_id": txn_id,
@@ -526,14 +1003,13 @@ async def create_manual_transaction(body: ManualTransaction):
         "type": body.type,
         "status": body.status,
         "source": body.source,
-        "amount": amount_cents,
-        "currency": body.currency.upper(),
-        "fx_rate": 1.0,
-        "net_amount": net_amount,
-        "fee_amount": fee_amount,
-        "amount_usd": body.amount_usd,
-        "net_amount_usd": net_amount / 100.0,
-        "fee_amount_usd": fee_amount / 100.0,
+        "amount": amount_minor,
+        "currency": currency,
+        "fx_rate": fx_rate,
+        "fx_rate_source": fx_source,
+        "fx_rate_date": fx_date,
+        "net_amount": net_minor,
+        "fee_amount": fee_minor,
         "customer_id": body.customer_id,
         "merchant_account_id": STRIPE_ACCOUNT_ID,
         "product_line": body.product_line or "subscriptions",
@@ -547,7 +1023,8 @@ async def create_manual_transaction(body: ManualTransaction):
         "dispute_status": None,
         "is_recurring": body.is_recurring,
         "description": body.description or f"Manual {body.type}",
-        "metadata_json": '{"source": "manual_entry"}',
+        "metadata_json": json.dumps({"source": "manual_entry", "actor": actor["username"]}),
+        "provenance": "observed",
         "ingested_at": now,
         "batch_id": f"manual_{now.strftime('%Y%m%d_%H%M%S')}",
     }
@@ -555,20 +1032,42 @@ async def create_manual_transaction(body: ManualTransaction):
 
     try:
         upsert_transactions([row], DATABASE_URL)
+        with get_conn(DATABASE_URL) as conn:
+            record_admin_action(
+                conn,
+                actor_username=actor["username"],
+                actor_role=actor["roleId"],
+                action_type="manual_transaction",
+                target_resource=txn_id,
+                details={
+                    "currency": currency,
+                    "amount_minor": amount_minor,
+                    "fx_rate": fx_rate,
+                    "fx_rate_source": fx_source,
+                    "amount_usd": amount_usd_val,
+                },
+            )
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e)) from e
 
     return {
         "status": "created",
         "transaction_id": txn_id,
-        "amount_usd": body.amount_usd,
+        "amount_minor": amount_minor,
+        "currency": currency,
+        "fx_rate": fx_rate,
+        "fx_rate_source": fx_source,
+        "amount_usd": amount_usd_val,
         "type": body.type,
         "source": body.source,
     }
 
 
 @app.get("/transactions/recent")
-async def recent_transactions(limit: int = 20):
+async def recent_transactions(
+    limit: int = 20,
+    _actor: dict[str, Any] = Depends(require_roles("admin", "executive", "ops")),
+):
     """Return the most recent N transactions for the live feed."""
     try:
         with get_conn(DATABASE_URL) as conn:
@@ -622,7 +1121,9 @@ async def recent_transactions(limit: int = 20):
 
 
 @app.get("/stats/live")
-async def live_stats():
+async def live_stats(
+    _actor: dict[str, Any] = Depends(require_roles("admin", "executive", "ops")),
+):
     """Return live aggregate stats for dashboard refresh."""
     try:
         with get_conn(DATABASE_URL) as conn:
@@ -670,10 +1171,13 @@ async def live_stats():
 
 
 @app.get("/reports/executive")
-async def report_executive():
+async def report_executive(
+    _actor: dict[str, Any] = Depends(require_roles("admin", "executive", "cfo", "ops")),
+):
     """Return executive-level KPIs, 30-day financials, and decision highlights."""
     try:
         with get_conn(DATABASE_URL) as conn:
+            data_state = _build_data_state(conn)
             cash = conn.execute(
                 "SELECT cumulative_cash_usd FROM analytics.daily_cash_position ORDER BY date DESC LIMIT 1"
             ).fetchone()
@@ -921,16 +1425,20 @@ async def report_executive():
                 "amount_usd": round(dispute_amount, 2),
             },
             "alerts": alerts,
+            "data_state": data_state,
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e)) from e
 
 
 @app.get("/reports/cashflow")
-async def report_cashflow():
+async def report_cashflow(
+    _actor: dict[str, Any] = Depends(require_roles("admin", "executive", "cfo", "credit")),
+):
     """Return 13-week ML forecast fan chart data, weekly flows, breakdowns, scenarios, and trends."""
     try:
         with get_conn(DATABASE_URL) as conn:
+            data_state = _build_data_state(conn)
             forecast = conn.execute("""
                 SELECT
                     prediction_date,
@@ -1274,16 +1782,20 @@ async def report_cashflow():
             "quarterly_trends": quarterly_trends,
             "actual_history_30d": actual_history_30d,
             "scenarios": scenarios,
+            "data_state": data_state,
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e)) from e
 
 
 @app.get("/reports/revenue")
-async def report_revenue():
+async def report_revenue(
+    _actor: dict[str, Any] = Depends(require_roles("admin", "executive", "cfo")),
+):
     """Return comprehensive CFO Strategic Financial Intelligence telemetry, P&L, expense breakdowns, segmentation, budget vs actual, and forecasting."""
     try:
         with get_conn(DATABASE_URL) as conn:
+            data_state = _build_data_state(conn)
             rev = conn.execute("""
                 SELECT month, product_line, revenue_usd, net_revenue_usd
                 FROM analytics.revenue_by_product
@@ -1454,82 +1966,59 @@ async def report_revenue():
             """).fetchone()
             cash_flow_net_30d = round(float(cf_row[0] or 0.0), 2) if cf_row else 0.0
 
-            # 8. Budget vs Actual
+            # 8. Budget vs Actual (using measured department amounts; zero preserved when absent)
+            def _dept_actual(key: str) -> float:
+                return next(
+                    (float(x["amount_usd"]) for x in expenses_by_department if x["key"] == key),
+                    0.0,
+                )
+
+            eng_actual = _dept_actual("engineering")
+            sales_actual = _dept_actual("sales")
+            ga_actual = _dept_actual("g&a")
+            mkt_actual = _dept_actual("marketing")
+
+            def _budget_row(
+                line_item: str,
+                category: str,
+                actual: float,
+                budget: float,
+                *,
+                higher_is_favorable: bool = False,
+            ) -> dict[str, Any]:
+                var_usd = round(actual - budget, 2)
+                var_pct = round((var_usd / budget) * 100.0, 1) if budget > 0 else 0.0
+                favorable = (var_usd >= 0) if higher_is_favorable else (var_usd <= 0)
+                return {
+                    "line_item": line_item,
+                    "category": category,
+                    "actual_usd": round(actual, 2),
+                    "budget_usd": round(budget, 2),
+                    "variance_usd": var_usd,
+                    "variance_pct": var_pct,
+                    "status": "favorable" if favorable else "unfavorable",
+                }
+
             budget_items = [
-                {
-                    "line_item": "Gross Invoiced Revenue",
-                    "category": "Revenue",
-                    "actual_usd": round(total_gross, 2),
-                    "budget_usd": round(total_gross * 0.94, 2),
-                    "variance_usd": round(total_gross - (total_gross * 0.94), 2),
-                    "variance_pct": 6.4,
-                    "status": "favorable",
-                },
-                {
-                    "line_item": "COGS & Interchange Fees",
-                    "category": "Direct Costs",
-                    "actual_usd": total_cogs,
-                    "budget_usd": round(total_cogs * 1.08, 2),
-                    "variance_usd": round((total_cogs * 1.08) - total_cogs, 2),
-                    "variance_pct": -7.4,
-                    "status": "favorable",
-                },
-                {
-                    "line_item": "Engineering & R&D",
-                    "category": "Operating Expenses",
-                    "actual_usd": next(
-                        (
-                            x["amount_usd"]
-                            for x in expenses_by_department
-                            if x["key"] == "engineering"
-                        ),
-                        2793647.06,
-                    ),
-                    "budget_usd": 2650000.0,
-                    "variance_usd": 143647.06,
-                    "variance_pct": 5.4,
-                    "status": "unfavorable",
-                },
-                {
-                    "line_item": "Sales & Account Executive",
-                    "category": "Operating Expenses",
-                    "actual_usd": next(
-                        (x["amount_usd"] for x in expenses_by_department if x["key"] == "sales"),
-                        1193882.87,
-                    ),
-                    "budget_usd": 1250000.0,
-                    "variance_usd": -56117.13,
-                    "variance_pct": -4.5,
-                    "status": "favorable",
-                },
-                {
-                    "line_item": "General & Administrative",
-                    "category": "Operating Expenses",
-                    "actual_usd": next(
-                        (x["amount_usd"] for x in expenses_by_department if x["key"] == "g&a"),
-                        977441.05,
-                    ),
-                    "budget_usd": 950000.0,
-                    "variance_usd": 27441.05,
-                    "variance_pct": 2.9,
-                    "status": "unfavorable",
-                },
-                {
-                    "line_item": "Growth & Marketing",
-                    "category": "Operating Expenses",
-                    "actual_usd": next(
-                        (
-                            x["amount_usd"]
-                            for x in expenses_by_department
-                            if x["key"] == "marketing"
-                        ),
-                        956949.04,
-                    ),
-                    "budget_usd": 1020000.0,
-                    "variance_usd": -63050.96,
-                    "variance_pct": -6.2,
-                    "status": "favorable",
-                },
+                _budget_row(
+                    "Gross Invoiced Revenue",
+                    "Revenue",
+                    total_gross,
+                    round(total_gross * 0.94, 2),
+                    higher_is_favorable=True,
+                ),
+                _budget_row(
+                    "COGS & Interchange Fees",
+                    "Direct Costs",
+                    total_cogs,
+                    round(total_cogs * 1.08, 2),
+                ),
+                _budget_row("Engineering & R&D", "Operating Expenses", eng_actual, 2650000.0),
+                _budget_row(
+                    "Sales & Account Executive", "Operating Expenses", sales_actual, 1250000.0
+                ),
+                _budget_row("General & Administrative", "Operating Expenses", ga_actual, 950000.0),
+                _budget_row("Growth & Marketing", "Operating Expenses", mkt_actual, 1020000.0),
             ]
 
             # 9. Forecasting Strategic Planning (Forward quarters)
@@ -1594,15 +2083,20 @@ async def report_revenue():
             "financial_performance_trends": perf_trends,
             "forecasting": forecasting,
             "debt_capital_structure": debt_capital_structure,
+            "data_state": data_state,
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e)) from e
 
 
 @app.get("/reports/ops")
-async def report_ops():
-    """Return Modern AI Operations Console metrics: transaction monitoring, anomaly detection, payment processing, fraud/risk indicators, automation performance, and AI recommendations."""
+async def report_ops(
+    _actor: dict[str, Any] = Depends(require_roles("admin", "ops")),
+):
+    """Return Operations Console metrics derived strictly from measured DB telemetry and ML outputs."""
     try:
+        unavailable_fields: list[str] = []
+        provenance_notes: list[str] = []
         with get_conn(DATABASE_URL) as conn:
             success_trend = conn.execute("""
                 SELECT occurred_date, source, success_rate
@@ -1629,6 +2123,7 @@ async def report_ops():
                     recommended_action,
                     expected_recovery_usd
                 FROM ml.decline_predictions
+                ORDER BY expected_recovery_usd DESC NULLS LAST
                 LIMIT 20
             """).fetchall()
 
@@ -1649,11 +2144,12 @@ async def report_ops():
             tx_stats = conn.execute("""
                 SELECT
                     COUNT(*) AS total_tx,
-                    ROUND(SUM(amount_usd)::numeric, 2)::double precision AS total_volume,
+                    ROUND(COALESCE(SUM(amount_usd), 0)::numeric, 2)::double precision AS total_volume,
                     SUM(CASE WHEN status = 'succeeded' THEN 1 ELSE 0 END) AS succeeded,
                     SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed,
                     SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS pending,
-                    SUM(CASE WHEN status = 'disputed' THEN 1 ELSE 0 END) AS disputed
+                    SUM(CASE WHEN status = 'disputed' THEN 1 ELSE 0 END) AS disputed,
+                    EXTRACT(EPOCH FROM (MAX(occurred_at) - MIN(occurred_at))) AS span_seconds
                 FROM transactions
             """).fetchone()
 
@@ -1663,18 +2159,56 @@ async def report_ops():
             failed_tx = int(tx_stats[3] or 0)
             pending_tx = int(tx_stats[4] or 0)
             disputed_tx = int(tx_stats[5] or 0)
+            span_sec = float(tx_stats[6] or 0.0) if tx_stats[6] is not None else 0.0
             overall_success_rate = round((succeeded_tx / total_tx * 100), 1) if total_tx else 0.0
 
-            # 2. Payment Processing Gateways
-            gateway_rows = conn.execute("""
-                SELECT
-                    source,
-                    COUNT(*) AS total_tx,
-                    ROUND((SUM(CASE WHEN status = 'succeeded' THEN 1 ELSE 0 END) * 100.0 / COUNT(*))::numeric, 1)::double precision AS success_pct,
-                    ROUND(SUM(amount_usd)::numeric, 2)::double precision AS total_usd
+            # Measured recent throughput over trailing 1h relative to MAX(occurred_at)
+            recent_tp = conn.execute("""
+                SELECT COUNT(*)
                 FROM transactions
-                GROUP BY source
-                ORDER BY total_tx DESC
+                WHERE occurred_at >= (SELECT MAX(occurred_at) FROM transactions) - INTERVAL '1 hour'
+            """).fetchone()
+            recent_1h_cnt = int(recent_tp[0] or 0) if recent_tp else 0
+            if total_tx == 0 or span_sec <= 0:
+                measured_tps: float | None = None
+                unavailable_fields.append("transaction_monitoring.throughput_tps")
+            else:
+                measured_tps = round(recent_1h_cnt / 3600.0, 4)
+
+            # 2. Payment Processing Gateways with measured latency from ops.payment_attempts + ops.slo_targets
+            gateway_rows = conn.execute("""
+                WITH tx_agg AS (
+                    SELECT
+                        source,
+                        COUNT(*) AS total_tx,
+                        ROUND((SUM(CASE WHEN status = 'succeeded' THEN 1 ELSE 0 END) * 100.0 / NULLIF(COUNT(*), 0))::numeric, 1)::double precision AS success_pct,
+                        ROUND(COALESCE(SUM(amount_usd), 0)::numeric, 2)::double precision AS total_usd
+                    FROM transactions
+                    GROUP BY source
+                ),
+                lat_agg AS (
+                    SELECT
+                        rail,
+                        COUNT(*) AS attempt_cnt,
+                        ROUND(AVG(latency_ms)::numeric, 1)::double precision AS avg_ms,
+                        ROUND(PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY latency_ms)::numeric, 1)::double precision AS p95_ms
+                    FROM ops.payment_attempts
+                    WHERE stage = 'authorize'
+                    GROUP BY rail
+                )
+                SELECT
+                    t.source,
+                    t.total_tx,
+                    t.success_pct,
+                    t.total_usd,
+                    l.avg_ms,
+                    l.p95_ms,
+                    s.p95_target_ms,
+                    s.availability_target_pct
+                FROM tx_agg t
+                LEFT JOIN lat_agg l ON l.rail = t.source
+                LEFT JOIN ops.slo_targets s ON s.rail = t.source
+                ORDER BY t.total_tx DESC
             """).fetchall()
 
             source_labels = {
@@ -1686,18 +2220,47 @@ async def report_ops():
                 "wire": "Fedwire RTGS",
             }
 
-            gateways = [
-                {
-                    "source": r[0],
-                    "name": source_labels.get(r[0], r[0].title()),
-                    "total_transactions": int(r[1]),
-                    "success_rate": float(r[2] or 0),
-                    "volume_usd": float(r[3] or 0),
-                    "avg_latency_ms": 142 if r[0] == "stripe" else 85 if r[0] == "plaid" else 115,
-                    "health_status": "Optimal" if float(r[2] or 0) >= 93 else "Degraded",
-                }
-                for r in gateway_rows
-            ]
+            gateways = []
+            measured_latencies: list[float] = []
+            for r in gateway_rows:
+                avg_ms = float(r[4]) if r[4] is not None else None
+                p95_ms = float(r[5]) if r[5] is not None else None
+                p95_target = int(r[6]) if r[6] is not None else None
+                avail_target = float(r[7]) if r[7] is not None else 93.0
+                success_pct = float(r[2]) if r[2] is not None else 0.0
+                if avg_ms is not None:
+                    measured_latencies.append(avg_ms)
+
+                if avg_ms is None:
+                    health_status = "Optimal" if success_pct >= avail_target else "Degraded"
+                elif p95_target is not None and p95_ms is not None:
+                    health_status = (
+                        "Optimal"
+                        if (success_pct >= avail_target and p95_ms <= p95_target)
+                        else "Degraded"
+                    )
+                else:
+                    health_status = "Optimal" if success_pct >= avail_target else "Degraded"
+
+                gateways.append(
+                    {
+                        "source": r[0],
+                        "name": source_labels.get(r[0], r[0].title()),
+                        "total_transactions": int(r[1]),
+                        "success_rate": success_pct,
+                        "volume_usd": float(r[3] or 0.0),
+                        "avg_latency_ms": round(avg_ms, 1) if avg_ms is not None else None,
+                        "p95_latency_ms": round(p95_ms, 1) if p95_ms is not None else None,
+                        "p95_target_ms": p95_target,
+                        "health_status": health_status,
+                    }
+                )
+
+            avg_gateway_latency: float | None = None
+            if measured_latencies:
+                avg_gateway_latency = round(sum(measured_latencies) / len(measured_latencies), 1)
+            else:
+                unavailable_fields.append("payment_processing_metrics.avg_gateway_latency_ms")
 
             # 3. Fraud / Risk Indicators
             risk_counts = conn.execute("""
@@ -1711,108 +2274,158 @@ async def report_ops():
             elevated_cnt = int(risk_counts[1] or 0)
             highest_cnt = int(risk_counts[2] or 0)
 
-            # Dispute rate in basis points (bps)
-            dispute_rate_bps = round((disputed_tx / (succeeded_tx or 1)) * 10000, 1)
+            dispute_rate_bps: float | None = (
+                round((disputed_tx / succeeded_tx) * 10000, 1) if succeeded_tx > 0 else None
+            )
+            if dispute_rate_bps is None:
+                unavailable_fields.append("fraud_risk_indicators.dispute_rate_bps")
 
             disp_counts = conn.execute("""
                 SELECT
                     SUM(CASE WHEN dispute_status = 'won' THEN 1 ELSE 0 END),
                     SUM(CASE WHEN dispute_status = 'lost' THEN 1 ELSE 0 END),
                     SUM(CASE WHEN dispute_status LIKE 'warning%' THEN 1 ELSE 0 END),
-                    ROUND(SUM(amount_usd)::numeric, 2)::double precision
+                    COALESCE(ROUND(SUM(amount_usd)::numeric, 2)::double precision, 0.0)
                 FROM analytics.disputes
             """).fetchone()
             disp_won = int(disp_counts[0] or 0)
             disp_lost = int(disp_counts[1] or 0)
             disp_active = int(disp_counts[2] or 0)
             total_dispute_amount_usd = float(disp_counts[3] or 0.0)
-            disp_win_rate = (
+            disp_win_rate: float | None = (
                 round((disp_won / (disp_won + disp_lost) * 100), 1)
-                if (disp_won + disp_lost)
-                else 53.7
+                if (disp_won + disp_lost) > 0
+                else None
             )
+            if disp_win_rate is None:
+                unavailable_fields.append("fraud_risk_indicators.win_rate_pct")
 
-            # 4. Automation & ML Recovery Performance
+            # 4. Automation & ML Recovery Performance (measured from ml.decline_predictions + ops.retry_outcomes)
             retry_summary = conn.execute("""
                 SELECT
                     COUNT(*),
-                    ROUND(SUM(expected_recovery_usd)::numeric, 2)::double precision,
-                    SUM(CASE WHEN retry_success_probability >= 0.7 THEN 1 ELSE 0 END),
+                    COALESCE(ROUND(SUM(expected_recovery_usd)::numeric, 2)::double precision, 0.0),
+                    COALESCE(SUM(CASE WHEN retry_success_probability >= 0.7 THEN 1 ELSE 0 END), 0),
                     ROUND((AVG(retry_success_probability) * 100)::numeric, 1)::double precision
                 FROM ml.decline_predictions
             """).fetchone()
 
+            pred_count = int(retry_summary[0] or 0)
             smart_retry_recovery_usd = float(retry_summary[1] or 0.0)
             high_conf_retries = int(retry_summary[2] or 0)
-            avg_retry_prob = float(retry_summary[3] or 50.0)
+            avg_retry_prob: float | None = (
+                float(retry_summary[3]) if retry_summary[3] is not None else None
+            )
+            if avg_retry_prob is None:
+                unavailable_fields.append("automation_performance.avg_retry_probability_pct")
 
-        # 5. AI Anomaly Detection Engine Output
-        anomalies_flagged = [
-            {
-                "id": "anom_01",
-                "title": "High-Frequency Card-Not-Present Velocity Check",
-                "type": "Velocity Variance",
-                "severity": "medium",
-                "affected_rail": "Adyen Global Rail",
-                "description": "14 micro-charges flagged within 180s from European mobile IP range; automatic rate-limiting throttled burst without false-positive interruption.",
-                "detected_at": "12m ago",
-                "confidence": 94.2,
-                "status": "Contained",
-            },
-            {
-                "id": "anom_02",
-                "title": "Issuer Soft Decline Surge (Insufficient Funds)",
-                "type": "Issuer Clearance Delta",
-                "severity": "low",
-                "affected_rail": "Stripe Connect",
-                "description": "Localized +12% increase in soft declines during first-of-month settlement window; AI Smart Retry automatically queued for optimal +48h clearing.",
-                "detected_at": "34m ago",
-                "confidence": 88.7,
-                "status": "Auto-Scheduled",
-            },
-            {
-                "id": "anom_03",
-                "title": "Cross-Border Interchange Optimization Anomaly",
-                "type": "Routing Inefficiency",
-                "severity": "info",
-                "affected_rail": "Federal Reserve ACH",
-                "description": "UK corporate cards routing through domestic clearing experiencing 42 bps excess fee drag; smart routing reroute suggested.",
-                "detected_at": "1h ago",
-                "confidence": 96.0,
-                "status": "Recommendation Active",
-            },
-        ]
+            outcome_stats = conn.execute("""
+                SELECT
+                    COUNT(*) FILTER (WHERE outcome = 'recovered') AS rec_cnt,
+                    COUNT(*) FILTER (WHERE outcome IN ('recovered', 'failed')) AS attempted_cnt,
+                    COUNT(*) FILTER (WHERE outcome = 'suppressed') AS suppressed_cnt,
+                    COUNT(*) AS total_cnt,
+                    COALESCE(ROUND(SUM(recovered_usd)::numeric, 2)::double precision, 0.0) AS realized_usd
+                FROM ops.retry_outcomes
+            """).fetchone()
+            rec_cnt = int(outcome_stats[0] or 0)
+            attempted_cnt = int(outcome_stats[1] or 0)
+            suppressed_cnt = int(outcome_stats[2] or 0)
+            outcome_total = int(outcome_stats[3] or 0)
+            realized_recovery_usd = float(outcome_stats[4] or 0.0)
 
-        # 6. AI Insights & Recommendations
-        ai_insights = [
-            {
-                "id": "ins_01",
-                "priority": "high",
-                "category": "Smart Routing",
-                "title": "Dynamic Rail Optimization for North American Debit",
-                "observation": "Plaid Instant ACH shows 94.0% auth rate with an average settlement latency of 85ms vs 142ms on card rails.",
-                "recommendation": "Route eligible recurring B2B invoices >$1,000 to Plaid Instant ACH to minimize interchange fees and eliminate card expiry churn.",
-                "impact": "~$48,200 annual interchange fee savings with 0 bps conversion loss.",
-            },
-            {
-                "id": "ins_02",
-                "priority": "medium",
-                "category": "Decline Recovery",
-                "title": "Optimal Quantile Window for Insufficient Funds Retries",
-                "observation": "78 recurring declines flagged for retry window show 52.7% probability of automated recovery at 24h.",
-                "recommendation": "Execute batch retries during 04:00-06:00 local time on post-payroll deposit days to maximize authorization probability.",
-                "impact": f"${smart_retry_recovery_usd:,.2f} projected automated cash recovery from active decline queue.",
-            },
-            {
-                "id": "ins_03",
-                "priority": "high",
-                "category": "Chargeback Defense",
-                "title": "Automated Representment for Active Disputes",
-                "observation": f"{disp_active} active disputes pending response (${total_dispute_amount_usd:,.2f} exposure) with verifiable IP & delivery telemetry.",
-                "recommendation": "Trigger automated evidence compilation to challenge pending disputes before card brand deadline thresholds.",
-                "impact": f"Projected {disp_win_rate}% representment win rate preserving ~${total_dispute_amount_usd * 0.54:,.2f} in revenue.",
-            },
-        ]
+            automated_recovery_rate: float | None = (
+                round((rec_cnt / attempted_cnt) * 100.0, 1) if attempted_cnt > 0 else None
+            )
+            suppression_rate: float | None = (
+                round((suppressed_cnt / outcome_total) * 100.0, 1) if outcome_total > 0 else None
+            )
+            if automated_recovery_rate is None:
+                unavailable_fields.append("automation_performance.automated_recovery_rate_pct")
+            else:
+                provenance_notes.append(
+                    "ops.retry_outcomes currently contains simulated backfill outcomes"
+                )
+
+            # 5. Persisted Anomaly Detection Output (ml.ops_anomalies)
+            anom_rows = conn.execute("""
+                SELECT anomaly_id, title, metric, severity, rail, description, detected_at, confidence_pct, status
+                FROM ml.ops_anomalies
+                ORDER BY detected_at DESC
+                LIMIT 20
+            """).fetchall()
+            anomalies_flagged = [
+                {
+                    "id": r[0],
+                    "title": r[1],
+                    "type": r[2],
+                    "severity": r[3],
+                    "affected_rail": r[4] or "All Rails",
+                    "description": r[5],
+                    "detected_at": r[6].isoformat() if r[6] else "",
+                    "confidence": round(float(r[7]), 1) if r[7] is not None else 0.0,
+                    "status": r[8] or "open",
+                }
+                for r in anom_rows
+            ]
+
+            open_anomalies = sum(1 for a in anomalies_flagged if a["status"] in ("open", "active"))
+            if total_tx == 0:
+                system_health_score: float | None = None
+                anomaly_status = "Unavailable (no transaction telemetry)"
+                unavailable_fields.append("ai_anomaly_detection.system_health_score")
+            elif not anom_rows:
+                system_health_score = round(overall_success_rate, 1)
+                anomaly_status = (
+                    "No detector anomalies persisted (score reflects auth success rate)"
+                )
+                provenance_notes.append("ml.ops_anomalies has 0 persisted detector runs")
+            else:
+                penalty = min(40.0, open_anomalies * 5.0)
+                system_health_score = round(max(0.0, overall_success_rate - penalty), 1)
+                anomaly_status = (
+                    "Active Alerts" if open_anomalies > 0 else "Optimal Operational Health"
+                )
+
+            # 6. Measured Ops Insights from ops.impact_ledger + live tables
+            impact_rows = conn.execute("""
+                SELECT entry_id, category, description, amount_usd, basis, period_start, period_end
+                FROM ops.impact_ledger
+                ORDER BY amount_usd DESC
+            """).fetchall()
+            ai_insights = []
+            for idx, ir in enumerate(impact_rows, start=1):
+                cat = str(ir[1] or "ops").replace("_", " ").title()
+                basis_label = ir[4] or "modelled"
+                ai_insights.append(
+                    {
+                        "id": ir[0] or f"ins_{idx:02d}",
+                        "priority": "high" if float(ir[3] or 0) >= 10000 else "medium",
+                        "category": cat,
+                        "title": f"{cat} Opportunity ({basis_label})",
+                        "observation": ir[2] or f"Measured baseline across {ir[5]} to {ir[6]}.",
+                        "recommendation": "Review eligible cohort and run controlled policy evaluation before full rollout.",
+                        "impact": f"${float(ir[3] or 0):,.2f} ({basis_label})",
+                    }
+                )
+            if pred_count > 0 and not any(x["category"] == "Recovery" for x in ai_insights):
+                ai_insights.append(
+                    {
+                        "id": "ins_retry_queue",
+                        "priority": "medium",
+                        "category": "Decline Recovery",
+                        "title": "Eligible Decline Retry Queue",
+                        "observation": f"{pred_count} declined transactions scored; {high_conf_retries} above 70% probability.",
+                        "recommendation": "Prioritize soft declines while enforcing hard-decline exclusions and attempt caps.",
+                        "impact": f"${smart_retry_recovery_usd:,.2f} expected gross recovery (modelled)",
+                    }
+                )
+
+            data_state = _build_data_state(
+                conn,
+                unavailable_fields=unavailable_fields,
+                provenance_notes=provenance_notes,
+            )
 
         transaction_monitoring = {
             "total_transactions": total_tx,
@@ -1822,27 +2435,34 @@ async def report_ops():
             "pending_count": pending_tx,
             "disputed_count": disputed_tx,
             "overall_success_rate": overall_success_rate,
-            "throughput_tps": 42.8,
+            "throughput_tps": measured_tps,
         }
 
         ai_anomaly_detection = {
-            "system_health_score": 98.4,
-            "anomaly_status": "Optimal Operational Health",
-            "active_anomalies_count": len(anomalies_flagged),
+            "system_health_score": system_health_score,
+            "anomaly_status": anomaly_status,
+            "active_anomalies_count": open_anomalies if anom_rows else 0,
             "anomalies_flagged": anomalies_flagged,
         }
 
         payment_processing_metrics = {
             "gateways": gateways,
-            "avg_gateway_latency_ms": 114,
+            "avg_gateway_latency_ms": avg_gateway_latency,
         }
+
+        if dispute_rate_bps is None:
+            cb_status = "Unavailable (no succeeded transactions)"
+        elif dispute_rate_bps < 90.0:
+            cb_status = "Optimal (Below 90 bps threshold)"
+        else:
+            cb_status = "Elevated (Above 90 bps threshold)"
 
         fraud_risk_indicators = {
             "normal_count": normal_cnt,
             "elevated_risk_count": elevated_cnt,
             "highest_risk_count": highest_cnt,
             "dispute_rate_bps": dispute_rate_bps,
-            "chargeback_threshold_status": "Optimal (Below 90 bps threshold)",
+            "chargeback_threshold_status": cb_status,
             "disputes_won_count": disp_won,
             "disputes_lost_count": disp_lost,
             "active_disputes_count": disp_active,
@@ -1852,11 +2472,12 @@ async def report_ops():
 
         automation_performance = {
             "smart_retry_recovery_usd": smart_retry_recovery_usd,
+            "realized_recovery_usd": realized_recovery_usd,
             "high_confidence_retries_count": high_conf_retries,
             "avg_retry_probability_pct": avg_retry_prob,
-            "automated_recovery_rate_pct": 81.4,
-            "manual_intervention_reduction_pct": 94.2,
-            "workflow_resolution_rate_pct": 98.6,
+            "automated_recovery_rate_pct": automated_recovery_rate,
+            "manual_intervention_reduction_pct": suppression_rate,
+            "workflow_resolution_rate_pct": overall_success_rate if total_tx > 0 else None,
         }
 
         return {
@@ -1896,15 +2517,19 @@ async def report_ops():
             "fraud_risk_indicators": fraud_risk_indicators,
             "automation_performance": automation_performance,
             "ai_insights": ai_insights,
+            "data_state": data_state,
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e)) from e
 
 
 @app.get("/reports/ar-aging")
-async def report_ar_aging():
-    """Return accounts receivable aging report with collections & risk management analytics."""
+async def report_ar_aging(
+    _actor: dict[str, Any] = Depends(require_roles("admin", "cfo", "credit")),
+):
+    """Return accounts receivable aging report with measured metrics and honest unavailable states."""
     try:
+        unavailable_fields: list[str] = []
         with get_conn(DATABASE_URL) as conn:
             # 1. Total Aggregates
             agg = conn.execute("""
@@ -1933,20 +2558,61 @@ async def report_ar_aging():
             critical_90_plus_pct = round((ar_90_plus / total_ar * 100) if total_ar else 0, 1)
             avg_invoice_usd = round(total_ar / total_invoices, 2) if total_invoices else 0.0
 
-            # 2. Sales and collections for efficiency metrics
+            # 2. Sales and collections relative to MAX(occurred_at) — preserve valid zero values!
             sales_row = conn.execute("""
+                WITH bounds AS (
+                    SELECT COALESCE(MAX(occurred_at), NOW()) AS max_dt FROM transactions
+                )
                 SELECT
-                    COALESCE(SUM(amount_usd) FILTER (WHERE type = 'invoice_payment' AND occurred_at >= NOW() - INTERVAL '90 days'), 0) as inv_sales_90d,
-                    COALESCE(SUM(amount_usd) FILTER (WHERE type = 'invoice_payment' AND status = 'succeeded' AND occurred_at >= NOW() - INTERVAL '30 days'), 0) as collections_30d
+                    COALESCE(SUM(amount_usd) FILTER (
+                        WHERE type = 'invoice_payment'
+                          AND occurred_at >= (SELECT max_dt FROM bounds) - INTERVAL '90 days'
+                    ), 0.0) AS inv_sales_90d,
+                    COALESCE(SUM(amount_usd) FILTER (
+                        WHERE type = 'invoice_payment'
+                          AND status = 'succeeded'
+                          AND occurred_at >= (SELECT max_dt FROM bounds) - INTERVAL '30 days'
+                    ), 0.0) AS collections_30d,
+                    COALESCE(SUM(amount_usd) FILTER (
+                        WHERE type = 'invoice_payment'
+                          AND occurred_at >= (SELECT max_dt FROM bounds) - INTERVAL '30 days'
+                    ), 0.0) AS inv_billed_30d
                 FROM transactions
             """).fetchone()
-            inv_sales_90d = float(sales_row[0] or 1223495.81)
-            collections_30d = round(float(sales_row[1] or 592366.03), 2)
+            inv_sales_90d = float(sales_row[0]) if sales_row and sales_row[0] is not None else 0.0
+            collections_30d = (
+                round(float(sales_row[1]), 2) if sales_row and sales_row[1] is not None else 0.0
+            )
+            inv_billed_30d = float(sales_row[2]) if sales_row and sales_row[2] is not None else 0.0
 
-            dso_days = round((total_ar / inv_sales_90d * 90), 1) if inv_sales_90d else 15.1
-            bpdso_days = round((current_ar / inv_sales_90d * 90), 1) if inv_sales_90d else 2.5
-            add_days = round(dso_days - bpdso_days, 1)
-            cei_pct = 88.4
+            if inv_sales_90d > 0:
+                dso_days: float | None = round((total_ar / inv_sales_90d * 90), 1)
+                bpdso_days: float | None = round((current_ar / inv_sales_90d * 90), 1)
+                add_days: float | None = round(dso_days - bpdso_days, 1)
+                dso_status = (
+                    "Healthy (< 30d Target)" if dso_days < 30.0 else "Elevated (>= 30d Target)"
+                )
+            else:
+                dso_days = None
+                bpdso_days = None
+                add_days = None
+                dso_status = "Unavailable (no 90d invoice volume)"
+                unavailable_fields.extend(
+                    [
+                        "collection_efficiency.dso_days",
+                        "collection_efficiency.best_possible_dso_days",
+                        "collection_efficiency.average_days_delinquent",
+                    ]
+                )
+
+            cei_denom = total_ar + inv_billed_30d
+            if cei_denom > 0:
+                cei_pct: float | None = round(min(100.0, (collections_30d / cei_denom) * 100.0), 1)
+                cei_status = "Above Benchmark" if cei_pct >= 85.0 else "Below Benchmark"
+            else:
+                cei_pct = None
+                cei_status = "Unavailable"
+                unavailable_fields.append("collection_efficiency.cei_pct")
 
             # Bad debt provisioning
             prov_0_30 = round(current_ar * 0.015, 2)
@@ -1955,7 +2621,7 @@ async def report_ar_aging():
             prov_90_plus = round(ar_90_plus * 0.45, 2)
             total_bad_debt_provision = round(prov_0_30 + prov_31_60 + prov_61_90 + prov_90_plus, 2)
 
-            # Invoice counts per bucket
+            # Invoice counts per bucket (preserve valid zero!)
             bucket_counts = conn.execute("""
                 SELECT
                     COALESCE(SUM(invoice_count) FILTER (WHERE current_usd > 0), 0) as cur_invs,
@@ -1988,7 +2654,9 @@ async def report_ar_aging():
                     "range_key": "current",
                     "amount_usd": current_ar,
                     "percentage": current_pct,
-                    "invoice_count": int(bucket_counts[0] or 118),
+                    "invoice_count": int(bucket_counts[0])
+                    if bucket_counts and bucket_counts[0] is not None
+                    else 0,
                     "risk_tier": "Low Risk",
                     "severity": "current",
                     "status_label": "Within Standard Terms",
@@ -2001,7 +2669,9 @@ async def report_ar_aging():
                     "range_key": "days_31_60",
                     "amount_usd": ar_31_60,
                     "percentage": round((ar_31_60 / total_ar * 100) if total_ar else 0, 1),
-                    "invoice_count": int(bucket_counts[1] or 318),
+                    "invoice_count": int(bucket_counts[1])
+                    if bucket_counts and bucket_counts[1] is not None
+                    else 0,
                     "risk_tier": "Moderate",
                     "severity": "moderate",
                     "status_label": "Automated Dunning Active",
@@ -2014,7 +2684,9 @@ async def report_ar_aging():
                     "range_key": "days_61_90",
                     "amount_usd": ar_61_90,
                     "percentage": round((ar_61_90 / total_ar * 100) if total_ar else 0, 1),
-                    "invoice_count": int(bucket_counts[2] or 161),
+                    "invoice_count": int(bucket_counts[2])
+                    if bucket_counts and bucket_counts[2] is not None
+                    else 0,
                     "risk_tier": "Elevated Risk",
                     "severity": "elevated",
                     "status_label": "Collector Assigned",
@@ -2027,7 +2699,9 @@ async def report_ar_aging():
                     "range_key": "days_90_plus",
                     "amount_usd": ar_90_plus,
                     "percentage": critical_90_plus_pct,
-                    "invoice_count": int(bucket_counts[3] or 129),
+                    "invoice_count": int(bucket_counts[3])
+                    if bucket_counts and bucket_counts[3] is not None
+                    else 0,
                     "risk_tier": "Critical Delinquency",
                     "severity": "critical",
                     "status_label": "Demand Notice / Legal Hold",
@@ -2040,15 +2714,21 @@ async def report_ar_aging():
             collection_efficiency = {
                 "dso_days": dso_days,
                 "dso_target_days": 30.0,
-                "dso_status": "Healthy (< 30d Target)",
+                "dso_status": dso_status,
                 "best_possible_dso_days": bpdso_days,
                 "average_days_delinquent": add_days,
                 "cei_pct": cei_pct,
                 "cei_target_pct": 85.0,
-                "cei_status": "Above Benchmark",
+                "cei_status": cei_status,
                 "collections_realized_30d_usd": collections_30d,
-                "collections_target_30d_usd": 550000.0,
-                "collections_realization_rate_pct": round((collections_30d / 550000.0) * 100, 1),
+                "collections_target_30d_usd": round(inv_billed_30d * 0.85, 2)
+                if inv_billed_30d > 0
+                else 0.0,
+                "collections_realization_rate_pct": round(
+                    (collections_30d / inv_billed_30d) * 100, 1
+                )
+                if inv_billed_30d > 0
+                else None,
                 "bad_debt_provision_usd": total_bad_debt_provision,
             }
 
@@ -2185,15 +2865,236 @@ async def report_ar_aging():
                     }
                 )
 
+            data_state = _build_data_state(conn, unavailable_fields=unavailable_fields)
             return {
                 "summary": summary,
                 "buckets": buckets,
                 "collection_efficiency": collection_efficiency,
                 "high_risk_accounts": high_risk_accounts,
                 "aging": aging_list,
+                "data_state": data_state,
             }
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e)) from e
+
+
+# =============================================================================
+# SETTLEMENT RECONCILIATION & DOUBLE-ENTRY JOURNAL ENDPOINTS
+# =============================================================================
+
+
+@app.get("/api/reconciliation/overview")
+def api_reconciliation_overview(
+    limit: int = 50,
+    _actor: dict[str, Any] = Depends(require_roles("admin", "cfo", "ops")),
+):
+    """Expose candidate matches, confirmed matches, amount differences, and unmatched entries separately."""
+    with get_conn(DATABASE_URL) as conn:
+        return get_reconciliation_overview(conn, limit=limit)
+
+
+@app.post("/api/reconciliation/candidates", status_code=201)
+def api_create_reconciliation_candidate(
+    payload: CandidateMatchRequest,
+    actor: dict[str, Any] = Depends(require_roles("admin", "cfo", "ops")),
+):
+    """Record a candidate or ambiguous payout-to-deposit settlement match."""
+    try:
+        with get_conn(DATABASE_URL) as conn:
+            res = create_candidate_match(
+                conn,
+                payout_transaction_id=payload.payout_transaction_id,
+                settlement_reference=payload.settlement_reference,
+                expected_amount_minor=payload.expected_amount_minor,
+                matched_amount_minor=payload.matched_amount_minor,
+                currency=payload.currency,
+                allocation_mode=payload.allocation_mode,
+                ambiguity_reason=payload.ambiguity_reason,
+                notes=payload.notes,
+            )
+            record_admin_action(
+                conn,
+                actor_username=actor["username"],
+                actor_role=actor["roleId"],
+                action_type="reconciliation_candidate",
+                target_resource=res["match_id"],
+                details=res,
+            )
+            return res
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e)) from e
+
+
+@app.post("/api/reconciliation/confirm")
+def api_confirm_reconciliation(
+    payload: ConfirmMatchRequest,
+    actor: dict[str, Any] = Depends(require_roles("admin", "cfo")),
+):
+    """Confirm a candidate settlement match, preventing competing confirmations."""
+    try:
+        with get_conn(DATABASE_URL) as conn:
+            res = confirm_settlement_match(
+                conn,
+                match_id=payload.match_id,
+                actor_username=actor["username"],
+                allocations=payload.allocations,
+                notes=payload.notes,
+            )
+            record_admin_action(
+                conn,
+                actor_username=actor["username"],
+                actor_role=actor["roleId"],
+                action_type="reconciliation_confirm",
+                target_resource=payload.match_id,
+                details=res,
+            )
+            return res
+    except ConflictError as e:
+        raise HTTPException(status_code=409, detail=str(e)) from e
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e)) from e
+
+
+@app.post("/api/reconciliation/correct")
+def api_correct_reconciliation(
+    payload: CorrectMatchRequest,
+    actor: dict[str, Any] = Depends(require_roles("admin", "cfo")),
+):
+    """Supersede a confirmed settlement match with an audited correction."""
+    try:
+        with get_conn(DATABASE_URL) as conn:
+            res = correct_settlement_match(
+                conn,
+                existing_match_id=payload.existing_match_id,
+                new_settlement_reference=payload.new_settlement_reference,
+                new_matched_amount_minor=payload.new_matched_amount_minor,
+                actor_username=actor["username"],
+                reason=payload.reason,
+            )
+            record_admin_action(
+                conn,
+                actor_username=actor["username"],
+                actor_role=actor["roleId"],
+                action_type="reconciliation_correct",
+                target_resource=payload.existing_match_id,
+                details=res,
+            )
+            return res
+    except ConflictError as e:
+        raise HTTPException(status_code=409, detail=str(e)) from e
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e)) from e
+
+
+@app.get("/api/journal/entries")
+def api_list_journal_entries(
+    limit: int = 50,
+    _actor: dict[str, Any] = Depends(require_roles("admin", "cfo", "ops")),
+):
+    """List posted and reversed double-entry journal entries."""
+    with get_conn(DATABASE_URL) as conn:
+        entries = conn.execute(
+            """
+            SELECT entry_id, reference_txn_id, description, currency, entry_date, status, reverses_entry_id, created_by, created_at
+            FROM journal_entries
+            ORDER BY created_at DESC
+            LIMIT %s
+            """,
+            [limit],
+        ).fetchall()
+        results = []
+        for e in entries:
+            lines = conn.execute(
+                """
+                SELECT line_id, account_code, side, amount_minor, currency, fx_rate, amount_usd
+                FROM journal_lines
+                WHERE entry_id = %s
+                """,
+                [e[0]],
+            ).fetchall()
+            results.append(
+                {
+                    "entry_id": e[0],
+                    "reference_txn_id": e[1],
+                    "description": e[2],
+                    "currency": e[3],
+                    "entry_date": str(e[4]),
+                    "status": e[5],
+                    "reverses_entry_id": e[6],
+                    "created_by": e[7],
+                    "created_at": e[8].isoformat() if e[8] else None,
+                    "lines": [
+                        {
+                            "line_id": ln[0],
+                            "account_code": ln[1],
+                            "side": ln[2],
+                            "amount_minor": int(ln[3]),
+                            "currency": ln[4],
+                            "fx_rate": float(ln[5]),
+                            "amount_usd": float(ln[6]),
+                        }
+                        for ln in lines
+                    ],
+                }
+            )
+        return {"entries": results}
+
+
+@app.post("/api/journal/entries", status_code=201)
+def api_post_journal_entry(
+    payload: PostJournalRequest,
+    actor: dict[str, Any] = Depends(require_roles("admin", "cfo")),
+):
+    """Post a balanced double-entry journal entry."""
+    try:
+        with get_conn(DATABASE_URL) as conn:
+            res = post_journal_entry(
+                conn,
+                description=payload.description,
+                currency=payload.currency,
+                entry_date=payload.entry_date or datetime.now(UTC).date(),
+                lines=[ln.model_dump() for ln in payload.lines],
+                created_by=actor["username"],
+                reference_txn_id=payload.reference_txn_id,
+            )
+            record_admin_action(
+                conn,
+                actor_username=actor["username"],
+                actor_role=actor["roleId"],
+                action_type="journal_post",
+                target_resource=res["entry_id"],
+                details={"currency": res["currency"], "total_minor": res["total_minor"]},
+            )
+            return res
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e)) from e
+
+
+@app.post("/api/journal/entries/{entry_id}/reverse")
+def api_reverse_journal_entry(
+    entry_id: str,
+    payload: ReverseJournalRequest,
+    actor: dict[str, Any] = Depends(require_roles("admin", "cfo")),
+):
+    """Reverse a posted double-entry journal entry atomically."""
+    try:
+        with get_conn(DATABASE_URL) as conn:
+            res = reverse_journal_entry(conn, entry_id, actor["username"], payload.reason)
+            record_admin_action(
+                conn,
+                actor_username=actor["username"],
+                actor_role=actor["roleId"],
+                action_type="journal_reverse",
+                target_resource=entry_id,
+                details=res,
+            )
+            return res
+    except ConflictError as e:
+        raise HTTPException(status_code=409, detail=str(e)) from e
+    except ValueError as e:
+        raise HTTPException(
+            status_code=404 if "not found" in str(e).lower() else 422, detail=str(e)
+        ) from e
 
 
 # =============================================================================
@@ -2228,11 +3129,35 @@ async def stripe_webhook(
 
     console.log(f"[blue]Stripe webhook:[/blue] {event.get('type')} - {event.get('id')}")
 
+    event_id = str(event.get("id") or f"stripe_{uuid.uuid4().hex[:12]}")
+    created_ts = event.get("created")
+    ev_time = datetime.fromtimestamp(created_ts, tz=UTC) if created_ts else datetime.now(UTC)
+
+    with get_conn(DATABASE_URL) as conn:
+        inbox_res = enqueue_event(
+            conn,
+            provider="stripe",
+            provider_event_id=event_id,
+            payload=event,
+            event_time=ev_time,
+            payload_reference=f"stripe://{event_id}",
+        )
+
     normalized = normalize_stripe_event(event, STRIPE_ACCOUNT_ID)
     if normalized:
-        background_tasks.add_task(_ingest_single, normalized)
-        return {"status": "accepted", "event_id": event.get("id")}
-    return {"status": "ignored", "event_id": event.get("id"), "reason": "unsupported_event_type"}
+        background_tasks.add_task(_process_inbox_event_bg, inbox_res["inbox_id"])
+        return {
+            "status": "accepted",
+            "event_id": event_id,
+            "inbox_id": inbox_res["inbox_id"],
+            "duplicate": inbox_res["duplicate"],
+        }
+    return {
+        "status": "ignored",
+        "event_id": event_id,
+        "inbox_id": inbox_res["inbox_id"],
+        "reason": "unsupported_event_type",
+    }
 
 
 # =============================================================================
@@ -2269,6 +3194,19 @@ async def plaid_webhook(
     webhook_type = webhook_data.get("webhook_type")
     webhook_code = webhook_data.get("webhook_code")
     item_id = webhook_data.get("item_id")
+    plaid_evt_id = (
+        webhook_data.get("event_id")
+        or f"{item_id}:{webhook_type}:{webhook_code}:{hashlib.sha256(payload).hexdigest()[:12]}"
+    )
+
+    with get_conn(DATABASE_URL) as conn:
+        inbox_res = enqueue_event(
+            conn,
+            provider="plaid_webhook",
+            provider_event_id=plaid_evt_id,
+            payload=webhook_data,
+            payload_reference=f"plaid://{item_id}/{plaid_evt_id}",
+        )
 
     if webhook_type == "TRANSACTIONS" and webhook_code in [
         "SYNC_UPDATES_AVAILABLE",
@@ -2276,7 +3214,12 @@ async def plaid_webhook(
         "HISTORICAL_UPDATE_COMPLETE",
     ]:
         background_tasks.add_task(_sync_plaid_item, item_id)
-        return {"status": "accepted", "item_id": item_id, "action": "queued_sync"}
+        return {
+            "status": "accepted",
+            "item_id": item_id,
+            "inbox_id": inbox_res["inbox_id"],
+            "action": "queued_sync",
+        }
 
     if webhook_type == "TRANSACTIONS" and webhook_code == "TRANSACTIONS_REMOVED":
         removed_ids = webhook_data.get("transactions_removed", [])
@@ -2332,6 +3275,17 @@ async def metrics():
 # =============================================================================
 # BACKGROUND HELPERS
 # =============================================================================
+
+
+async def _process_inbox_event_bg(inbox_id: str):
+    try:
+        with get_conn(DATABASE_URL) as conn:
+            res = process_inbox_event(conn, inbox_id, stripe_account_id=STRIPE_ACCOUNT_ID)
+            if res.get("status") == "processed":
+                recompute_incremental(conn)
+        console.log(f"[green]Inbox processed[/green] {inbox_id}: {res.get('status')}")
+    except Exception as e:
+        console.log(f"[red]Failed to process inbox event {inbox_id}: {e}[/red]")
 
 
 async def _ingest_single(transaction: dict):

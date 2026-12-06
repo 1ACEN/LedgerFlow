@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { TABS } from './lib/tabs';
+import { DataStatusSnapshot, subscribeDataState } from './lib/api';
 import { ThemeProvider } from './lib/ThemeContext';
 import { ThemeToggle } from './components/ThemeToggle';
 import { AuthProvider, useAuth } from './features/auth/AuthContext';
@@ -12,9 +13,16 @@ import CashflowTab from './features/cashflow/CashflowTab';
 import { ExecutiveTab } from './features/executive/ExecutiveTab';
 import { OpsTab } from './features/ops/OpsTab';
 import { LivePipelineTab } from './features/live-pipeline/LivePipelineTab';
+import { MlPlatformTab } from './features/ml-platform/MlPlatformTab';
 
-function formatLastUpdated(d: Date): string {
-  return 'Updated ' + d.toLocaleTimeString();
+function formatRetrievedTime(iso: string | null): string {
+  if (!iso) return 'Not retrieved yet';
+  return 'Retrieved ' + new Date(iso).toLocaleTimeString();
+}
+
+function formatSourceEventTime(iso: string | null): string {
+  if (!iso) return 'Source Event: Unavailable';
+  return 'Latest Event ' + new Date(iso).toLocaleString();
 }
 
 function MainDashboard() {
@@ -31,7 +39,12 @@ function MainDashboard() {
     return user?.role.id === 'admin' ? 'executive' : user?.role.allowedTabs[0] || 'executive';
   });
 
-  const [lastUpdated, setLastUpdated] = useState(() => formatLastUpdated(new Date()));
+  const [dataStatus, setDataStatus] = useState<DataStatusSnapshot>({
+    retrievedAt: null,
+    latestSourceEventAt: null,
+    status: 'idle',
+    errorMessage: null,
+  });
   const [refreshKey, setRefreshKey] = useState(0);
 
   const isFreezeLoading = typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('freeze_loading') === 'true';
@@ -41,17 +54,16 @@ function MainDashboard() {
   const [isLoading, setIsLoading] = useState(!isSkipLoading);
   const [loadingMsg, setLoadingMsg] = useState('Initializing Financial Telemetry...');
 
+  useEffect(() => {
+    return subscribeDataState(setDataStatus);
+  }, []);
+
   // Ensure user always lands on an authorized module for their role
   useEffect(() => {
     if (user && user.role.id !== 'admin' && !user.role.allowedTabs.includes(activeTab)) {
       setActiveTab(user.role.allowedTabs[0] || 'executive');
     }
   }, [user, activeTab]);
-
-  // Update header timestamp on tab change
-  useEffect(() => {
-    setLastUpdated(formatLastUpdated(new Date()));
-  }, [activeTab]);
 
   // Handle switching tabs with 1s loading animation
   const handleTabChange = (newTabId: string) => {
@@ -62,9 +74,8 @@ function MainDashboard() {
     setActiveTab(newTabId);
   };
 
-  // One and only refresh button of the dashboard
+  // Refresh triggers report re-fetch; UI timestamp only updates after successful retrieval
   const handleRefresh = () => {
-    setLastUpdated(formatLastUpdated(new Date()));
     setLoadingMsg('Refreshing Live Financial Feed...');
     setIsLoading(true);
     setRefreshKey((k) => k + 1);
@@ -121,12 +132,23 @@ function MainDashboard() {
 
           <div className="header-spacer" />
 
-          {/* Top Bar Actions: ONLY Last Updated, Live, Theme Toggle, Refresh */}
+          {/* Top Bar Actions: Retrieval Timestamp + Latest Source Event + Status + Theme Toggle + Refresh */}
           <div className="header-actions">
-            {/* 1. Last Updated Button */}
-            <div className="last-updated" title="Telemetry sync status">
+            {/* 1. Honest Retrieval & Source Event Timestamps */}
+            <div
+              className="last-updated"
+              title={
+                dataStatus.errorMessage
+                  ? `Fetch failed: ${dataStatus.errorMessage}`
+                  : `${formatRetrievedTime(dataStatus.retrievedAt)} | ${formatSourceEventTime(dataStatus.latestSourceEventAt)}`
+              }
+            >
               <span className="dot" />
-              <span>{lastUpdated}</span>
+              <span>
+                {dataStatus.status === 'error'
+                  ? 'Retrieval Failed (Stale)'
+                  : `${formatRetrievedTime(dataStatus.retrievedAt)} · ${formatSourceEventTime(dataStatus.latestSourceEventAt)}`}
+              </span>
             </div>
 
             {/* 2. Live Button with ONLY 'Live' written */}
@@ -160,6 +182,7 @@ function MainDashboard() {
         {activeTab === 'ops' && <OpsTab refreshKey={refreshKey} />}
         {activeTab === 'ar-aging' && <ArAgingTab refreshKey={refreshKey} />}
         {activeTab === 'live-pipeline' && <LivePipelineTab refreshKey={refreshKey} />}
+        {activeTab === 'ml-platform' && <MlPlatformTab refreshKey={refreshKey} />}
       </main>
     </div>
   );

@@ -1,4 +1,5 @@
 import { useState, useEffect, useCallback } from 'react';
+import { apiFetch, DataStateMetadata, publishDataError, publishDataState } from '../../lib/api';
 
 export interface DeclineItem {
   code: string;
@@ -40,7 +41,7 @@ export interface TransactionMonitoringStats {
   pending_count: number;
   disputed_count: number;
   overall_success_rate: number;
-  throughput_tps: number;
+  throughput_tps: number | null;
 }
 
 export interface AnomalyFlag {
@@ -56,7 +57,7 @@ export interface AnomalyFlag {
 }
 
 export interface AiAnomalyDetection {
-  system_health_score: number;
+  system_health_score: number | null;
   anomaly_status: string;
   active_anomalies_count: number;
   anomalies_flagged: AnomalyFlag[];
@@ -68,35 +69,38 @@ export interface PaymentGatewayStats {
   total_transactions: number;
   success_rate: number;
   volume_usd: number;
-  avg_latency_ms: number;
+  avg_latency_ms: number | null;
+  p95_latency_ms?: number | null;
+  p95_target_ms?: number | null;
   health_status: 'Optimal' | 'Degraded' | 'Healthy';
 }
 
 export interface PaymentProcessingMetrics {
   gateways: PaymentGatewayStats[];
-  avg_gateway_latency_ms: number;
+  avg_gateway_latency_ms: number | null;
 }
 
 export interface FraudRiskIndicators {
   normal_count: number;
   elevated_risk_count: number;
   highest_risk_count: number;
-  dispute_rate_bps: number;
+  dispute_rate_bps: number | null;
   chargeback_threshold_status: string;
   disputes_won_count: number;
   disputes_lost_count: number;
   active_disputes_count: number;
-  win_rate_pct: number;
+  win_rate_pct: number | null;
   total_dispute_amount_usd: number;
 }
 
 export interface AutomationPerformanceStats {
   smart_retry_recovery_usd: number;
+  realized_recovery_usd?: number;
   high_confidence_retries_count: number;
-  avg_retry_probability_pct: number;
-  automated_recovery_rate_pct: number;
-  manual_intervention_reduction_pct: number;
-  workflow_resolution_rate_pct: number;
+  avg_retry_probability_pct: number | null;
+  automated_recovery_rate_pct: number | null;
+  manual_intervention_reduction_pct: number | null;
+  workflow_resolution_rate_pct: number | null;
 }
 
 export interface AiInsight {
@@ -120,6 +124,7 @@ export interface OpsReportResponse {
   fraud_risk_indicators?: FraudRiskIndicators;
   automation_performance?: AutomationPerformanceStats;
   ai_insights?: AiInsight[];
+  data_state?: DataStateMetadata;
 }
 
 export interface OpsKpis {
@@ -137,15 +142,16 @@ export interface OpsKpis {
   failedCount: number;
   pendingCount: number;
   disputedCount: number;
-  throughputTps: number;
-  systemHealthScore: number;
+  throughputTps: number | null;
+  systemHealthScore: number | null;
   anomalyStatus: string;
   anomaliesFlagged: AnomalyFlag[];
   gateways: PaymentGatewayStats[];
-  disputeRateBps: number;
-  disputeWinRatePct: number;
-  automatedRecoveryRatePct: number;
-  manualReductionPct: number;
+  avgGatewayLatencyMs: number | null;
+  disputeRateBps: number | null;
+  disputeWinRatePct: number | null;
+  automatedRecoveryRatePct: number | null;
+  manualReductionPct: number | null;
   aiInsights: AiInsight[];
 }
 
@@ -157,41 +163,41 @@ const defaultMonitoring: TransactionMonitoringStats = {
   pending_count: 0,
   disputed_count: 0,
   overall_success_rate: 0,
-  throughput_tps: 0,
+  throughput_tps: null,
 };
 
 const defaultAnomaly: AiAnomalyDetection = {
-  system_health_score: 98.4,
-  anomaly_status: 'Optimal Operational Health',
+  system_health_score: null,
+  anomaly_status: 'Unavailable',
   active_anomalies_count: 0,
   anomalies_flagged: [],
 };
 
 const defaultGateways: PaymentProcessingMetrics = {
   gateways: [],
-  avg_gateway_latency_ms: 114,
+  avg_gateway_latency_ms: null,
 };
 
 const defaultFraud: FraudRiskIndicators = {
   normal_count: 0,
   elevated_risk_count: 0,
   highest_risk_count: 0,
-  dispute_rate_bps: 0,
-  chargeback_threshold_status: 'Optimal (Below 90 bps threshold)',
+  dispute_rate_bps: null,
+  chargeback_threshold_status: 'Unavailable',
   disputes_won_count: 0,
   disputes_lost_count: 0,
   active_disputes_count: 0,
-  win_rate_pct: 53.7,
+  win_rate_pct: null,
   total_dispute_amount_usd: 0,
 };
 
 const defaultAutomation: AutomationPerformanceStats = {
   smart_retry_recovery_usd: 0,
   high_confidence_retries_count: 0,
-  avg_retry_probability_pct: 50.0,
-  automated_recovery_rate_pct: 81.4,
-  manual_intervention_reduction_pct: 94.2,
-  workflow_resolution_rate_pct: 98.6,
+  avg_retry_probability_pct: null,
+  automated_recovery_rate_pct: null,
+  manual_intervention_reduction_pct: null,
+  workflow_resolution_rate_pct: null,
 };
 
 export function computeOpsKpis(data: OpsReportResponse | null): OpsKpis {
@@ -210,15 +216,16 @@ export function computeOpsKpis(data: OpsReportResponse | null): OpsKpis {
       failedCount: 0,
       pendingCount: 0,
       disputedCount: 0,
-      throughputTps: 0,
-      systemHealthScore: 98.4,
-      anomalyStatus: 'Optimal Operational Health',
+      throughputTps: null,
+      systemHealthScore: null,
+      anomalyStatus: 'Unavailable',
       anomaliesFlagged: [],
       gateways: [],
-      disputeRateBps: 0,
-      disputeWinRatePct: 0,
-      automatedRecoveryRatePct: 81.4,
-      manualReductionPct: 94.2,
+      avgGatewayLatencyMs: null,
+      disputeRateBps: null,
+      disputeWinRatePct: null,
+      automatedRecoveryRatePct: null,
+      manualReductionPct: null,
       aiInsights: [],
     };
   }
@@ -256,11 +263,11 @@ export function computeOpsKpis(data: OpsReportResponse | null): OpsKpis {
   return {
     totalDeclines,
     topDeclineCode,
-    avgSuccessRate: monitoring.overall_success_rate || avgSuccessRate,
-    potentialRecoveryUsd: automation.smart_retry_recovery_usd || potentialRecoveryUsd,
-    highConfidenceRetryCount: automation.high_confidence_retries_count || highConfidenceRetryCount,
-    activeDisputesCount: fraud.active_disputes_count || activeDisputesCount,
-    totalDisputeAmount: fraud.total_dispute_amount_usd || totalDisputeAmount,
+    avgSuccessRate: data.transaction_monitoring?.overall_success_rate ?? avgSuccessRate,
+    potentialRecoveryUsd: data.automation_performance?.smart_retry_recovery_usd ?? potentialRecoveryUsd,
+    highConfidenceRetryCount: data.automation_performance?.high_confidence_retries_count ?? highConfidenceRetryCount,
+    activeDisputesCount: data.fraud_risk_indicators?.active_disputes_count ?? activeDisputesCount,
+    totalDisputeAmount: data.fraud_risk_indicators?.total_dispute_amount_usd ?? totalDisputeAmount,
     totalTransactions: monitoring.total_transactions,
     totalVolumeUsd: monitoring.total_volume_usd,
     succeededCount: monitoring.succeeded_count,
@@ -272,6 +279,7 @@ export function computeOpsKpis(data: OpsReportResponse | null): OpsKpis {
     anomalyStatus: anomaly.anomaly_status,
     anomaliesFlagged: anomaly.anomalies_flagged,
     gateways: processing.gateways,
+    avgGatewayLatencyMs: processing.avg_gateway_latency_ms,
     disputeRateBps: fraud.dispute_rate_bps,
     disputeWinRatePct: fraud.win_rate_pct,
     automatedRecoveryRatePct: automation.automated_recovery_rate_pct,
@@ -289,14 +297,17 @@ export function useOps(refreshKey?: number) {
     setLoading(true);
     setError(null);
     try {
-      const res = await fetch('/reports/ops');
+      const res = await apiFetch('/reports/ops');
       if (!res.ok) {
         throw new Error(`Failed to load ops report (status ${res.status})`);
       }
       const json: OpsReportResponse = await res.json();
       setData(json);
+      publishDataState(json.data_state);
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Unknown error');
+      const msg = err instanceof Error ? err.message : 'Unknown error';
+      setError(msg);
+      publishDataError(msg);
     } finally {
       setLoading(false);
     }

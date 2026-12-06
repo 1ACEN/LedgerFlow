@@ -222,7 +222,7 @@ def generate_transactions(
         cur = np.random.choice(CURRENCIES, p=[0.65, 0.15, 0.1, 0.03, 0.03, 0.04])
         currencies.append(cur)
         fx_rates.append(
-            {"USD": 1.0, "EUR": 0.92, "GBP": 0.79, "CAD": 0.73, "AUD": 0.65, "JPY": 0.0067}[cur]
+            {"USD": 1.0, "EUR": 1.0870, "GBP": 1.2658, "CAD": 0.73, "AUD": 0.65, "JPY": 0.0067}[cur]
         )
 
         t = types[i]
@@ -382,6 +382,18 @@ def generate_transactions(
             "amount": amounts,
             "currency": currencies,
             "fx_rate": fx_rates,
+            "fx_rate_source": [
+                {
+                    "USD": "base_usd",
+                    "EUR": "ecb_reference",
+                    "GBP": "boe_reference",
+                    "CAD": "boc_reference",
+                    "AUD": "rba_reference",
+                    "JPY": "boj_reference",
+                }[c]
+                for c in currencies
+            ],
+            "fx_rate_date": [oa.date() for oa in occurred_ats],
             "net_amount": net_amounts,
             "fee_amount": fee_amounts,
             "customer_id": customer_ids,
@@ -397,6 +409,7 @@ def generate_transactions(
             "dispute_status": dispute_statuses,
             "description": descriptions,
             "metadata_json": metadata_json,
+            "provenance": ["simulated"] * n_rows,
             "ingested_at": ingested_at,
             "batch_id": batch_ids,
         }

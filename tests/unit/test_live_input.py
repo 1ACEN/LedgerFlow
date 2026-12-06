@@ -167,7 +167,12 @@ class TestAPIEndpoints:
     @pytest.fixture
     def client(self, pg_test_url, monkeypatch):
         monkeypatch.setattr("scripts.api.webhooks.DATABASE_URL", pg_test_url)
-        return TestClient(app)
+        c = TestClient(app)
+        login_res = c.post("/api/auth/login", json={"username": "admin", "password": "admin"})
+        assert login_res.status_code == 200
+        token = login_res.json()["token"]
+        c.headers.update({"Authorization": f"Bearer {token}"})
+        return c
 
     def test_health_endpoint(self, client):
         """Verify GET /health returns 200 and healthy status."""
@@ -246,7 +251,8 @@ class TestAPIEndpoints:
             assert enriched_key in data
         assert data["summary"]["total_outstanding_usd"] >= 0
         assert len(data["buckets"]) == 4
-        assert data["collection_efficiency"]["dso_days"] >= 0
+        dso = data["collection_efficiency"]["dso_days"]
+        assert dso is None or dso >= 0
 
     def test_revenue_report_endpoint(self, client):
         """Verify GET /reports/revenue returns revenue by product and monthly P&L."""

@@ -199,7 +199,7 @@ const OpsTabContent = ({ refreshKey }: OpsTabProps) => {
         >
           <PaymentGatewayMetricsCard
             gateways={kpis.gateways}
-            avgLatencyMs={data?.payment_processing_metrics?.avg_gateway_latency_ms || 114}
+            avgLatencyMs={data?.payment_processing_metrics?.avg_gateway_latency_ms ?? null}
           />
           <FraudRiskIndicatorsCard
             fraud={data?.fraud_risk_indicators || {
@@ -207,7 +207,7 @@ const OpsTabContent = ({ refreshKey }: OpsTabProps) => {
               elevated_risk_count: 0,
               highest_risk_count: 0,
               dispute_rate_bps: kpis.disputeRateBps,
-              chargeback_threshold_status: 'Optimal',
+              chargeback_threshold_status: 'Unavailable',
               disputes_won_count: 0,
               disputes_lost_count: 0,
               active_disputes_count: kpis.activeDisputesCount,

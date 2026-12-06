@@ -1,6 +1,7 @@
 // Data access and calculations for the CFO & Revenue tab.
 // Mirrors the /reports/revenue response from scripts/api/webhooks.py.
 import { useState, useEffect, useCallback } from 'react';
+import { apiFetch, DataStateMetadata, publishDataError, publishDataState } from '../../lib/api';
 
 export interface RevenueRow {
   month: string;
@@ -311,10 +312,10 @@ export function groupIncomeStatement(rows: RevenueRow[]): ProductMonthGroup[] {
   });
 }
 
-export async function fetchRevenue(): Promise<RevenueResponse> {
-  const r = await fetch('/reports/revenue');
+export async function fetchRevenue(): Promise<RevenueResponse & { data_state?: DataStateMetadata }> {
+  const r = await apiFetch('/reports/revenue');
   if (!r.ok) throw new Error(`reports/revenue returned ${r.status}`);
-  return (await r.json()) as RevenueResponse;
+  return (await r.json()) as RevenueResponse & { data_state?: DataStateMetadata };
 }
 
 export function useRevenue(refreshKey?: number) {
@@ -328,8 +329,11 @@ export function useRevenue(refreshKey?: number) {
     try {
       const res = await fetchRevenue();
       setData(res);
+      publishDataState(res.data_state);
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Unknown error');
+      const msg = err instanceof Error ? err.message : 'Unknown error';
+      setError(msg);
+      publishDataError(msg);
     } finally {
       setLoading(false);
     }

@@ -13,6 +13,13 @@ import polars as pl
 from rich.console import Console
 
 from scripts.db.connection import copy_upsert_dataframe, get_conn
+from scripts.utils.currency import (
+    REFERENCE_SEED_RATES,
+    get_minor_unit_exponent,
+    resolve_fx_rate,
+    to_minor_units,
+    validate_currency,
+)
 
 console = Console()
 
@@ -93,6 +100,8 @@ _INSERT_COLS = [
     "amount",
     "currency",
     "fx_rate",
+    "fx_rate_source",
+    "fx_rate_date",
     "net_amount",
     "fee_amount",
     "customer_id",
@@ -109,6 +118,7 @@ _INSERT_COLS = [
     "is_recurring",
     "description",
     "metadata_json",
+    "provenance",
     "ingested_at",
     "batch_id",
 ]
@@ -129,6 +139,8 @@ def upsert_transactions(transactions: list[dict], db_url: str | None = None) -> 
             row.setdefault(col, None)
         if row.get("is_recurring") is None:
             row["is_recurring"] = False
+        if row.get("provenance") is None:
+            row["provenance"] = "observed"
         if row.get("metadata_json") is not None and not isinstance(row["metadata_json"], str):
             row["metadata_json"] = json.dumps(row["metadata_json"])
         clean.append({col: row[col] for col in _INSERT_COLS})
@@ -154,6 +166,8 @@ def upsert_transactions(transactions: list[dict], db_url: str | None = None) -> 
             "amount": pl.Int64,
             "currency": pl.String,
             "fx_rate": pl.Float64,
+            "fx_rate_source": pl.String,
+            "fx_rate_date": pl.Date,
             "net_amount": pl.Int64,
             "fee_amount": pl.Int64,
             "customer_id": pl.String,
@@ -170,6 +184,7 @@ def upsert_transactions(transactions: list[dict], db_url: str | None = None) -> 
             "is_recurring": pl.Boolean,
             "description": pl.String,
             "metadata_json": pl.String,
+            "provenance": pl.String,
             "ingested_at": pl.Datetime("us", "UTC"),
             "batch_id": pl.String,
         },
@@ -210,7 +225,9 @@ def upsert_transactions(transactions: list[dict], db_url: str | None = None) -> 
 # =============================================================================
 
 
-def normalize_stripe_event(event: dict, stripe_account_id: str) -> dict | None:
+def normalize_stripe_event(
+    event: dict, stripe_account_id: str, conn: object | None = None
+) -> dict | None:
     """
     Normalize a Stripe event dict to unified transaction schema.
     Works for both batch (Event object) and webhook (raw dict).
@@ -231,23 +248,37 @@ def normalize_stripe_event(event: dict, stripe_account_id: str) -> dict | None:
     created = obj.get("created", event.get("created"))
     occurred_at = datetime.fromtimestamp(created, tz=UTC) if created else datetime.now(UTC)
 
-    amount = obj.get("amount", 0)
-    currency = obj.get("currency", "usd").upper()
+    amount = int(obj.get("amount", 0))
+    currency = validate_currency(obj.get("currency", "usd"))
+    if conn is not None:
+        fx_rate, fx_source, fx_date = resolve_fx_rate(conn, currency, occurred_at)
+    else:
+        if currency not in REFERENCE_SEED_RATES:
+            raise ValueError(f"No FX rate available for currency '{currency}'")
+        fx_rate, fx_source = REFERENCE_SEED_RATES[currency]
+        fx_date = occurred_at.date()
+
     status = STATUS_MAP.get(obj.get("status", "succeeded"), "succeeded")
     customer_id = obj.get("customer")
 
     decline_code = None
-    if txn_type == "charge" and status == "failed":
-        decline_code = obj.get("failure_code")
+    if status == "failed":
+        decline_code = obj.get("failure_code") or (obj.get("last_payment_error") or {}).get("code")
 
     risk_level = obj.get("outcome", {}).get("risk_level", "normal")
     dispute_id = obj.get("dispute")
     description = obj.get("description") or obj.get("statement_descriptor") or ""
-    metadata = obj.get("metadata", {})
+    metadata = obj.get("metadata", {}) or {}
+    invoice_id = obj.get("invoice") or metadata.get("invoice_id")
+    original_transaction_id = metadata.get("original_transaction_id") or obj.get(
+        "original_transaction_id"
+    )
 
+    exp = get_minor_unit_exponent(currency)
+    fixed_fee = 30 if exp == 2 else 0
     fee_amount = 0
     if txn_type == "charge" and status == "succeeded":
-        fee_amount = int(amount * 0.029 + 30)
+        fee_amount = int(amount * 0.029 + fixed_fee)
     elif txn_type == "refund":
         fee_amount = -int(amount * 0.029)
 
@@ -269,7 +300,9 @@ def normalize_stripe_event(event: dict, stripe_account_id: str) -> dict | None:
         "source": "stripe",
         "amount": amount,
         "currency": currency,
-        "fx_rate": 1.0,
+        "fx_rate": fx_rate,
+        "fx_rate_source": fx_source,
+        "fx_rate_date": fx_date,
         "net_amount": net_amount,
         "fee_amount": fee_amount,
         "customer_id": customer_id,
@@ -286,8 +319,11 @@ def normalize_stripe_event(event: dict, stripe_account_id: str) -> dict | None:
         "is_recurring": False,
         "description": description,
         "metadata_json": json.dumps(metadata),
+        "provenance": "observed",
         "ingested_at": now,
         "batch_id": f"stripe_webhook_{now.strftime('%Y%m%d_%H%M%S')}",
+        "invoice_id": invoice_id,
+        "original_transaction_id": original_transaction_id,
     }
     base.update(_date_fields(occurred_at))
     return base
@@ -298,7 +334,9 @@ def normalize_stripe_event(event: dict, stripe_account_id: str) -> dict | None:
 # =============================================================================
 
 
-def normalize_plaid_transaction(txn: dict, account_id: str) -> dict | None:
+def normalize_plaid_transaction(
+    txn: dict, account_id: str, conn: object | None = None
+) -> dict | None:
     """
     Normalize a Plaid transaction dict to unified schema.
     """
@@ -328,15 +366,24 @@ def normalize_plaid_transaction(txn: dict, account_id: str) -> dict | None:
     plaid_category = (txn.get("category") or ["UNCATEGORIZED"])[0]
     txn_type, product_line = PLAID_TO_INTERNAL.get(plaid_category, ("charge", "operations"))
 
-    amount_cents = int(abs(txn.get("amount", 0) * 100))
+    currency = validate_currency(txn.get("iso_currency_code") or "USD")
+    amount_minor = to_minor_units(abs(txn.get("amount", 0)), currency)
     is_credit = txn.get("amount", 0) < 0
-    net_amount = amount_cents if is_credit else -amount_cents
+    net_amount = amount_minor if is_credit else -amount_minor
 
     occurred_at = datetime.combine(
         datetime.strptime(txn.get("date"), "%Y-%m-%d").date(),
         datetime.min.time(),
         tzinfo=UTC,
     )
+    if conn is not None:
+        fx_rate, fx_source, fx_date = resolve_fx_rate(conn, currency, occurred_at)
+    else:
+        if currency not in REFERENCE_SEED_RATES:
+            raise ValueError(f"No FX rate available for currency '{currency}'")
+        fx_rate, fx_source = REFERENCE_SEED_RATES[currency]
+        fx_date = occurred_at.date()
+
     now = datetime.now(UTC)
 
     base = {
@@ -347,9 +394,11 @@ def normalize_plaid_transaction(txn: dict, account_id: str) -> dict | None:
         "type": txn_type,
         "status": "succeeded",
         "source": "plaid",
-        "amount": amount_cents,
-        "currency": txn.get("iso_currency_code") or "USD",
-        "fx_rate": 1.0,
+        "amount": amount_minor,
+        "currency": currency,
+        "fx_rate": fx_rate,
+        "fx_rate_source": fx_source,
+        "fx_rate_date": fx_date,
         "net_amount": net_amount,
         "fee_amount": 0,
         "customer_id": None,
@@ -366,6 +415,7 @@ def normalize_plaid_transaction(txn: dict, account_id: str) -> dict | None:
         "is_recurring": False,
         "description": txn.get("name") or txn.get("merchant_name") or "Bank transaction",
         "metadata_json": json.dumps({"plaid_category": plaid_category, "account_id": account_id}),
+        "provenance": "observed",
         "ingested_at": now,
         "batch_id": f"plaid_webhook_{now.strftime('%Y%m%d_%H%M%S')}",
     }

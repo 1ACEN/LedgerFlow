@@ -24,7 +24,7 @@ export const ROLES: Record<string, UserRole> = {
     department: 'Executive Operations & Infrastructure',
     badge: 'Super Admin',
     badgeColor: '#38bdf8',
-    allowedTabs: ['executive', 'cashflow', 'revenue', 'ops', 'ar-aging', 'live-pipeline'],
+    allowedTabs: ['executive', 'cashflow', 'revenue', 'ops', 'ar-aging', 'live-pipeline', 'ml-platform'],
     description: 'Unrestricted full access to all 6 financial telemetry & intelligence tabs.',
   },
   executive: {
@@ -44,7 +44,7 @@ export const ROLES: Record<string, UserRole> = {
     department: 'Finance & Treasury',
     badge: 'CFO / Treasury',
     badgeColor: '#3b82f6',
-    allowedTabs: ['revenue', 'cashflow', 'ar-aging', 'executive'],
+    allowedTabs: ['revenue', 'cashflow', 'ar-aging', 'executive', 'ml-platform'],
     description: 'Strategic margin intelligence, cash forecasts, budget variances & receivables.',
   },
   ops: {
@@ -54,7 +54,7 @@ export const ROLES: Record<string, UserRole> = {
     department: 'Payment Engineering & AI Ops',
     badge: 'Fintech Ops',
     badgeColor: '#10b981',
-    allowedTabs: ['ops', 'live-pipeline', 'executive'],
+    allowedTabs: ['ops', 'live-pipeline', 'executive', 'ml-platform'],
     description: 'Real-time transaction surveillance, AI anomaly telemetry & payment rail latency.',
   },
   credit: {

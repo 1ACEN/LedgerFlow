@@ -1,4 +1,5 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
+import { apiFetch, publishDataError, publishDataState } from '../../lib/api';
 
 export interface TodayStats {
   volume: number;
@@ -106,20 +107,32 @@ export function useLivePipeline(refreshKey?: number, pollingEnabled: boolean = t
 
   const fetchStats = useCallback(async () => {
     try {
-      const res = await fetch('/stats/live');
+      const res = await apiFetch('/stats/live');
       if (!res.ok) throw new Error(`Live stats error (status ${res.status})`);
       const data: LiveStatsResponse = await res.json();
       setStats(data);
+      publishDataState({
+        status: data.total_transactions === 0 ? 'empty' : 'fresh',
+        retrieved_at: data.timestamp || new Date().toISOString(),
+        latest_source_event_at: data.last_ingested,
+        latest_ingested_at: data.last_ingested,
+        total_source_transactions: data.total_transactions,
+        unavailable_fields: [],
+        stale_fields: [],
+        provenance_notes: [],
+      });
     } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Failed to fetch live stats';
       if (isInitialLoad.current) {
-        setError(err instanceof Error ? err.message : 'Failed to fetch live stats');
+        setError(msg);
       }
+      publishDataError(msg);
     }
   }, []);
 
   const fetchRecent = useCallback(async () => {
     try {
-      const res = await fetch('/transactions/recent?limit=25');
+      const res = await apiFetch('/transactions/recent?limit=25');
       if (!res.ok) throw new Error(`Transactions error (status ${res.status})`);
       const data: RecentTransactionsResponse = await res.json();
       setTransactions(data.transactions || []);
@@ -157,7 +170,7 @@ export function useLivePipeline(refreshKey?: number, pollingEnabled: boolean = t
     setSubmitting(true);
     setSubmitResult(null);
     try {
-      const res = await fetch('/transactions/manual', {
+      const res = await apiFetch('/transactions/manual', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
@@ -168,7 +181,7 @@ export function useLivePipeline(refreshKey?: number, pollingEnabled: boolean = t
         throw new Error(errJson.detail || `Server error (${res.status})`);
       }
 
-      setSubmitResult({ success: true, message: 'Ingested successfully into DuckDB!' });
+      setSubmitResult({ success: true, message: 'Ingested successfully into PostgreSQL ledger!' });
       await refreshAll();
       return true;
     } catch (err: unknown) {

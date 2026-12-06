@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { useAuth } from './AuthContext';
 import { ROLES, DEMO_CREDENTIALS } from './types';
 import { ThemeToggle } from '../../components/ThemeToggle';
@@ -33,6 +33,18 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onSuccess }) => {
   const [error, setError] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [showDemoHelp, setShowDemoHelp] = useState(false);
+  const [demoCredentialsEnabled, setDemoCredentialsEnabled] = useState(false);
+
+  useEffect(() => {
+    fetch('/api/auth/roles')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (data && typeof data.demo_credentials_enabled === 'boolean') {
+          setDemoCredentialsEnabled(data.demo_credentials_enabled);
+        }
+      })
+      .catch(() => {});
+  }, []);
 
   const handleSignIn = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -208,44 +220,46 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onSuccess }) => {
                 </button>
               </div>
 
-              {/* Collapsible Reference Credentials Helper */}
-              <div className="demo-credentials-drawer">
-                <button
-                  type="button"
-                  className="demo-credentials-toggle"
-                  onClick={() => setShowDemoHelp((prev) => !prev)}
-                >
-                  <span>{showDemoHelp ? '▾ Hide Built-In Seed Accounts' : '▸ View Built-In Seed Accounts'}</span>
-                  <span className="demo-badge">Verified DB</span>
-                </button>
+              {/* Collapsible Reference Credentials Helper (only in explicit dev config) */}
+              {demoCredentialsEnabled && (
+                <div className="demo-credentials-drawer">
+                  <button
+                    type="button"
+                    className="demo-credentials-toggle"
+                    onClick={() => setShowDemoHelp((prev) => !prev)}
+                  >
+                    <span>{showDemoHelp ? '▾ Hide Built-In Seed Accounts' : '▸ View Built-In Seed Accounts'}</span>
+                    <span className="demo-badge">Dev Only</span>
+                  </button>
 
-                {showDemoHelp && (
-                  <div className="demo-credentials-list">
-                    <p className="demo-hint">
-                      The database is pre-seeded with these role credentials. Click any username to copy into the field:
-                    </p>
-                    <div className="demo-chips">
-                      {DEMO_CREDENTIALS.map((cred) => (
-                        <button
-                          key={cred.roleId}
-                          type="button"
-                          className="demo-chip"
-                          onClick={() => {
-                            setUsername(cred.username);
-                            setPassword(cred.password);
-                            setError('');
-                          }}
-                        >
-                          <span className="chip-role">{cred.label}</span>
-                          <span className="chip-creds">
-                            user: <strong>{cred.username}</strong> • pass: <strong>{cred.password}</strong>
-                          </span>
-                        </button>
-                      ))}
+                  {showDemoHelp && (
+                    <div className="demo-credentials-list">
+                      <p className="demo-hint">
+                        Development mode seed credentials. Click any account to populate sign-in:
+                      </p>
+                      <div className="demo-chips">
+                        {DEMO_CREDENTIALS.map((cred) => (
+                          <button
+                            key={cred.roleId}
+                            type="button"
+                            className="demo-chip"
+                            onClick={() => {
+                              setUsername(cred.username);
+                              setPassword(cred.password);
+                              setError('');
+                            }}
+                          >
+                            <span className="chip-role">{cred.label}</span>
+                            <span className="chip-creds">
+                              user: <strong>{cred.username}</strong> • pass: <strong>{cred.password}</strong>
+                            </span>
+                          </button>
+                        ))}
+                      </div>
                     </div>
-                  </div>
-                )}
-              </div>
+                  )}
+                </div>
+              )}
             </form>
           )}
 
@@ -288,7 +302,9 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onSuccess }) => {
               <div className="form-group">
                 <label>ORGANIZATIONAL ROLE & ACCESS LEVEL</label>
                 <div className="signup-roles-grid">
-                  {Object.values(ROLES).map((role) => {
+                  {Object.values(ROLES)
+                    .filter((role) => role.id === 'ops' || role.id === 'credit')
+                    .map((role) => {
                     const isSelected = signupRole === role.id;
                     return (
                       <button
