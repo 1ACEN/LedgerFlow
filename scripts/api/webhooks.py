@@ -110,6 +110,7 @@ STRIPE_ACCOUNT_ID = os.getenv("STRIPE_ACCOUNT_ID", "acct_default")
 PLAID_WEBHOOK_SECRET = os.getenv("PLAID_WEBHOOK_SECRET")
 DEMO_MODE = os.getenv("DEMO_MODE", "true").lower() == "true"
 DEMO_INTERVAL_SEC = float(os.getenv("DEMO_INTERVAL_SEC", "4"))
+DEMO_DAILY_CAP = int(os.getenv("DEMO_DAILY_CAP", "120"))
 
 # Event set once the DB schema is confirmed ready
 _db_ready = threading.Event()
@@ -545,15 +546,26 @@ def _build_demo_transaction() -> dict:
 
 
 def _demo_stream_loop():
-    """Background thread: insert one synthetic transaction every DEMO_INTERVAL_SEC seconds."""
+    """Background thread: insert one synthetic transaction every DEMO_INTERVAL_SEC seconds (capped daily)."""
     import time
 
     # Wait for DB schema to be ready before first insert
     _db_ready.wait(timeout=30)
     while True:
         try:
-            txn = _build_demo_transaction()
-            upsert_transactions([txn], DATABASE_URL)
+            with get_conn(DATABASE_URL) as conn:
+                cnt_row = conn.execute(
+                    """
+                    SELECT COUNT(*) FROM transactions
+                    WHERE occurred_date = CURRENT_DATE
+                      AND batch_id LIKE 'demo_%%'
+                      AND batch_id NOT LIKE 'demo_hist_%%'
+                    """
+                ).fetchone()
+                today_demo_cnt = int(cnt_row[0] or 0) if cnt_row else 0
+            if today_demo_cnt < DEMO_DAILY_CAP:
+                txn = _build_demo_transaction()
+                upsert_transactions([txn], DATABASE_URL)
         except Exception as e:
             console.log(f"[red]Demo stream error: {e}[/red]")
         time.sleep(DEMO_INTERVAL_SEC)
@@ -1073,36 +1085,90 @@ async def create_manual_transaction(
 @app.get("/transactions/recent")
 async def recent_transactions(
     limit: int = 20,
-    _actor: dict[str, Any] = Depends(require_roles("admin", "executive", "ops")),
+    month: str | None = None,
+    date: str | None = None,
+    product_line: str | None = None,
+    department: str | None = None,
+    customer_tier: str | None = None,
+    _actor: dict[str, Any] = Depends(require_roles("admin", "executive", "cfo", "ops", "credit")),
 ):
-    """Return the most recent N transactions for the live feed."""
+    """Return recent transactions, optionally filtered by cross-filter dimensions."""
     try:
+        clauses: list[str] = []
+        params: list[Any] = []
+        join_customers = False
+
+        if date:
+            clauses.append("t.occurred_date = %s::date")
+            params.append(date)
+        elif month:
+            clauses.append("TO_CHAR(t.occurred_date, 'YYYY-MM') = %s")
+            params.append(month)
+
+        if product_line:
+            clauses.append("t.product_line = %s")
+            params.append(product_line)
+
+        if department:
+            clauses.append("LOWER(t.department) = LOWER(%s)")
+            params.append(department)
+
+        if customer_tier:
+            join_customers = True
+            clauses.append("LOWER(c.plan) = LOWER(%s)")
+            params.append(customer_tier)
+
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        join_sql = (
+            "LEFT JOIN customers c ON t.customer_id = c.customer_id" if join_customers else ""
+        )
+        has_filters = bool(clauses)
+        order_sql = (
+            "ORDER BY t.occurred_at DESC, t.ingested_at DESC"
+            if has_filters
+            else "ORDER BY t.ingested_at DESC"
+        )
+
         with get_conn(DATABASE_URL) as conn:
+            total_matching = int(
+                conn.execute(
+                    f"SELECT COUNT(*) FROM transactions t {join_sql} {where_sql}",
+                    params,
+                ).fetchone()[0]
+                or 0
+            )
             rows = conn.execute(
-                """
+                f"""
                 SELECT
-                    transaction_id,
-                    occurred_at,
-                    type,
-                    status,
-                    source,
-                    amount_usd,
-                    net_amount_usd,
-                    fee_amount_usd,
-                    currency,
-                    product_line,
-                    description,
-                    decline_code,
-                    ingested_at
-                FROM transactions
-                ORDER BY ingested_at DESC
+                    t.transaction_id,
+                    t.occurred_at,
+                    t.occurred_date,
+                    t.type,
+                    t.status,
+                    t.source,
+                    t.amount_usd,
+                    t.net_amount_usd,
+                    t.fee_amount_usd,
+                    t.currency,
+                    t.product_line,
+                    t.department,
+                    t.basis,
+                    t.provenance,
+                    t.description,
+                    t.decline_code,
+                    t.ingested_at
+                FROM transactions t
+                {join_sql}
+                {where_sql}
+                {order_sql}
                 LIMIT %s
             """,
-                [limit],
+                [*params, limit],
             ).fetchall()
             cols = [
                 "transaction_id",
                 "occurred_at",
+                "occurred_date",
                 "type",
                 "status",
                 "source",
@@ -1111,6 +1177,9 @@ async def recent_transactions(
                 "fee_amount_usd",
                 "currency",
                 "product_line",
+                "department",
+                "basis",
+                "provenance",
                 "description",
                 "decline_code",
                 "ingested_at",
@@ -1118,11 +1187,11 @@ async def recent_transactions(
             result = []
             for row in rows:
                 d = dict(zip(cols, row, strict=False))
-                for k in ("occurred_at", "ingested_at"):
+                for k in ("occurred_at", "occurred_date", "ingested_at"):
                     if d[k] is not None:
                         d[k] = d[k].isoformat() if hasattr(d[k], "isoformat") else str(d[k])
                 result.append(d)
-        return {"transactions": result, "count": len(result)}
+        return {"transactions": result, "count": len(result), "total_matching": total_matching}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e)) from e
 
@@ -1179,9 +1248,11 @@ async def live_stats(
 
 @app.get("/reports/executive")
 async def report_executive(
+    month: str | None = None,
+    date: str | None = None,
     _actor: dict[str, Any] = Depends(require_roles("admin", "executive", "cfo", "ops")),
 ):
-    """Return executive-level KPIs, 30-day financials, and decision highlights."""
+    """Return executive-level KPIs, 30-day (or selected month) financials, and decision highlights."""
     try:
         with get_conn(DATABASE_URL) as conn:
             data_state = _build_data_state(conn)
@@ -1200,26 +1271,105 @@ async def report_executive(
             total_txns = int(conn.execute("SELECT COUNT(*) FROM transactions").fetchone()[0] or 0)
             last_ingested = conn.execute("SELECT MAX(ingested_at) FROM transactions").fetchone()[0]
 
-            cash_trend = conn.execute("""
-                SELECT date, cumulative_cash_usd, net_flow_usd, inflows_usd, outflows_usd
-                FROM analytics.daily_cash_position
-                ORDER BY date DESC
-                LIMIT 30
-            """).fetchall()
-            cash_trend = list(
-                reversed(
-                    [
-                        {
-                            "date": str(r[0]),
-                            "cash": round(float(r[1] or 0), 2),
-                            "net": round(float(r[2] or 0), 2),
-                            "inflows": round(float(r[3] or 0), 2),
-                            "outflows": round(float(r[4] or 0), 2),
-                        }
-                        for r in cash_trend
-                    ]
+            if month:
+                cash_trend_rows = conn.execute(
+                    """
+                    SELECT date, cumulative_cash_usd, net_flow_usd, inflows_usd, outflows_usd
+                    FROM analytics.daily_cash_position
+                    WHERE TO_CHAR(date, 'YYYY-MM') = %s
+                    ORDER BY date ASC
+                """,
+                    [month],
+                ).fetchall()
+                cash_trend = [
+                    {
+                        "date": str(r[0]),
+                        "cash": round(float(r[1] or 0), 2),
+                        "net": round(float(r[2] or 0), 2),
+                        "inflows": round(float(r[3] or 0), 2),
+                        "outflows": round(float(r[4] or 0), 2),
+                    }
+                    for r in cash_trend_rows
+                ]
+            else:
+                cash_trend_rows = conn.execute("""
+                    SELECT date, cumulative_cash_usd, net_flow_usd, inflows_usd, outflows_usd
+                    FROM analytics.daily_cash_position
+                    ORDER BY date DESC
+                    LIMIT 30
+                """).fetchall()
+                cash_trend = list(
+                    reversed(
+                        [
+                            {
+                                "date": str(r[0]),
+                                "cash": round(float(r[1] or 0), 2),
+                                "net": round(float(r[2] or 0), 2),
+                                "inflows": round(float(r[3] or 0), 2),
+                                "outflows": round(float(r[4] or 0), 2),
+                            }
+                            for r in cash_trend_rows
+                        ]
+                    )
                 )
-            )
+
+            # Product-wise revenue breakdown for selected date, selected month, or latest 30 days
+            if date:
+                prod_rows = conn.execute(
+                    """
+                    SELECT
+                        COALESCE(product_line, 'other') AS product_line,
+                        ROUND(SUM(amount_usd)::numeric, 2)::double precision AS revenue,
+                        ROUND(SUM(net_amount_usd)::numeric, 2)::double precision AS net_revenue
+                    FROM transactions
+                    WHERE occurred_date = %s::date
+                      AND type IN ('charge', 'invoice_payment')
+                      AND status = 'succeeded'
+                      AND product_line IS NOT NULL
+                    GROUP BY product_line
+                    ORDER BY revenue DESC
+                """,
+                    [date],
+                ).fetchall()
+            elif month:
+                prod_rows = conn.execute(
+                    """
+                    SELECT
+                        COALESCE(product_line, 'other') AS product_line,
+                        ROUND(SUM(amount_usd)::numeric, 2)::double precision AS revenue,
+                        ROUND(SUM(net_amount_usd)::numeric, 2)::double precision AS net_revenue
+                    FROM transactions
+                    WHERE TO_CHAR(occurred_date, 'YYYY-MM') = %s
+                      AND type IN ('charge', 'invoice_payment')
+                      AND status = 'succeeded'
+                      AND product_line IS NOT NULL
+                    GROUP BY product_line
+                    ORDER BY revenue DESC
+                """,
+                    [month],
+                ).fetchall()
+            else:
+                prod_rows = conn.execute("""
+                    SELECT
+                        COALESCE(product_line, 'other') AS product_line,
+                        ROUND(SUM(amount_usd)::numeric, 2)::double precision AS revenue,
+                        ROUND(SUM(net_amount_usd)::numeric, 2)::double precision AS net_revenue
+                    FROM transactions
+                    WHERE occurred_at >= (SELECT COALESCE(MAX(occurred_at), CURRENT_TIMESTAMP) FROM transactions) - INTERVAL '30 days'
+                      AND type IN ('charge', 'invoice_payment')
+                      AND status = 'succeeded'
+                      AND product_line IS NOT NULL
+                    GROUP BY product_line
+                    ORDER BY revenue DESC
+                """).fetchall()
+            product_breakdown = [
+                {
+                    "product_line": r[0],
+                    "revenue": round(float(r[1] or 0), 2),
+                    "net_revenue": round(float(r[2] or 0), 2),
+                }
+                for r in prod_rows
+            ]
 
             # 30-Day Financial Metrics (Revenue, Expenses, Net Profit, Margins)
             fin_30d = conn.execute("""
@@ -1422,6 +1572,7 @@ async def report_executive(
             "net_margin_pct": net_margin_pct,
             "revenue_growth_mom": rev_growth_mom,
             "monthly_comparison": monthly_comparison,
+            "product_breakdown": product_breakdown,
             "ar_risk": {
                 "total_outstanding_usd": round(total_ar, 2),
                 "overdue_90plus_usd": round(overdue_90, 2),

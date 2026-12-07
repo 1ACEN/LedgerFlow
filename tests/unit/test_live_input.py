@@ -202,13 +202,25 @@ class TestAPIEndpoints:
         assert "transaction_id" in data
 
     def test_recent_transactions_endpoint(self, client):
-        """Verify GET /transactions/recent returns a list of transactions."""
+        """Verify GET /transactions/recent returns transactions and supports cross-filter params."""
         response = client.get("/transactions/recent?limit=5")
         assert response.status_code == 200
         data = response.json()
         assert "transactions" in data
         assert "count" in data
+        assert "total_matching" in data
         assert isinstance(data["transactions"], list)
+
+        # Verify optional cross-filter parameters work cleanly
+        filtered = client.get(
+            "/transactions/recent?limit=10&product_line=subscriptions&month=2026-09"
+        )
+        assert filtered.status_code == 200
+        filtered_data = filtered.json()
+        assert "transactions" in filtered_data
+        for tx in filtered_data["transactions"]:
+            assert tx["product_line"] == "subscriptions"
+            assert tx["occurred_date"].startswith("2026-09")
 
     def test_live_stats_endpoint(self, client):
         """Verify GET /stats/live returns aggregate metrics."""
@@ -325,7 +337,7 @@ class TestAPIEndpoints:
         assert "best_case" in data["scenarios"]
 
     def test_executive_report_endpoint(self, client):
-        """Verify GET /reports/executive returns cash, runway, and cash trajectory trend."""
+        """Verify GET /reports/executive returns cash, runway, trajectory, and supports month/date filtering."""
         response = client.get("/reports/executive")
         assert response.status_code == 200
         data = response.json()
@@ -337,13 +349,23 @@ class TestAPIEndpoints:
             "total_transactions",
             "last_ingested",
             "cash_trend",
+            "product_breakdown",
         ]:
             assert key in data
         assert isinstance(data["cash_trend"], list)
+        assert isinstance(data["product_breakdown"], list)
         if data["cash_trend"]:
             row = data["cash_trend"][0]
             for key in ["date", "cash", "net", "inflows", "outflows"]:
                 assert key in row
+
+        # Verify month filter slices cash_trend while preserving 6-month comparison
+        month_res = client.get("/reports/executive?month=2026-09")
+        assert month_res.status_code == 200
+        month_data = month_res.json()
+        assert "monthly_comparison" in month_data
+        for pt in month_data["cash_trend"]:
+            assert pt["date"].startswith("2026-09")
 
     def test_ops_report_endpoint(self, client):
         """Verify GET /reports/ops returns declines, success trends, retry advisor, and disputes."""

@@ -2,25 +2,26 @@
 """
 LedgerFlow: Historical Data Enhancement & Cloud Database Persistence
 
-Performs fast, safe, idempotent calibration and historical data enhancement across:
+Performs safe, idempotent calibration and historical backfill across:
 - Executive Page: Revenue vs Expenses Comparison (6-month trajectory)
 - Executive Page: Daily Inflow vs Outflow (30-day cash velocity)
 - Cashflow & Forecast: Cash Runway & Scenario Sensitivity Projections
 - CFO & Revenue: Financial Performance Trends and Operating Leverage (12-month)
-- CFO & Revenue: Monthly Revenue by Product Line (13-month stacked)
+- CFO & Revenue: Monthly Revenue by Product Line (14-month stacked)
 
-Key achievements:
-1. Calibrates November 2026 (Nov 1-16) to a realistic ~$450k MTD ($25k-$35k/day), eliminating the $11M / $2.5M/day spike.
-2. Backfills Nov 1-10 with realistic, smooth daily cashflows (no empty gaps).
-3. Backfills 2025-11 and 2025-12 so the 13-month timeline starts at ~$320k-$350k with complete product lines.
-4. Generates both cash and accrual records with valid customer references.
-5. Updates ml.cash_flow_forecast with realistic 91-day P10/P50/P90 quantile projections.
-6. Operates directly on the cloud database (Supabase) and local PostgreSQL.
+Design guarantees:
+1. Preserves all genuine/observed user records untouched.
+2. Prunes only runaway simulated `demo_%` spam so live spikes do not dwarf history.
+3. Backfills both `cash` and `accrual` synthetic records (`provenance = 'simulated'`,
+   explicit JSON metadata) across all 5 product lines and 6 departments.
+4. Regenerates 91-day P10/P50/P90 quantile forecasts and differentiated runway metrics.
+5. Idempotent execution: safe to re-run without creating duplicate rows.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import random
 import sys
@@ -44,8 +45,15 @@ PRODUCT_LINES = [
     "ecommerce",
     "professional_services",
 ]
-
 PRODUCT_WEIGHTS = [0.35, 0.25, 0.20, 0.12, 0.08]
+
+ACCOUNT_CODES = {
+    "subscriptions": "4000-revenue",
+    "platform_fees": "4400-revenue",
+    "marketplace": "4200-revenue",
+    "ecommerce": "4300-revenue",
+    "professional_services": "4100-revenue",
+}
 
 DEPARTMENTS = ["engineering", "sales", "marketing", "g&a", "operations", "support"]
 DEPT_WEIGHTS = [0.35, 0.22, 0.15, 0.12, 0.10, 0.06]
@@ -53,43 +61,89 @@ DEPT_WEIGHTS = [0.35, 0.22, 0.15, 0.12, 0.10, 0.06]
 SOURCES = ["stripe", "adyen", "ach", "plaid"]
 SOURCE_WEIGHTS = [0.55, 0.20, 0.15, 0.10]
 
+# Synthetic filter clause so genuine user/stripe/plaid records are NEVER touched
+_SYNTHETIC_FILTER = """(
+    provenance = 'simulated'
+    OR batch_id LIKE 'demo_%%'
+    OR batch_id LIKE 'simtest_%%'
+    OR batch_id LIKE 'tx_hf_%%'
+)"""
+
 
 def get_existing_customers(conn: Any) -> list[str]:
     """Fetch existing customer IDs from the database."""
     cur = conn.cursor()
-    cur.execute("SELECT customer_id FROM customers LIMIT 500;")
+    cur.execute("SELECT customer_id FROM customers ORDER BY customer_id LIMIT 500;")
     rows = cur.fetchall()
     if rows:
         return [r[0] for r in rows]
-    return [f"cus_demo_{i:04d}" for i in range(1, 51)]
+    return [f"cus_{i:06d}" for i in range(1, 51)]
 
 
-def backfill_date_range(
+def prune_excess_demo_spam(conn: Any, keep_per_day: int = 45) -> int:
+    """
+    Prune runaway auto-generated `demo_%` rows on days where more than `keep_per_day`
+    simulated `demo_%` records accumulated (keeping the newest `keep_per_day` per day).
+    Genuine/observed non-demo records are never touched.
+    """
+    cur = conn.cursor()
+    cur.execute(
+        """
+        WITH ranked AS (
+            SELECT
+                transaction_id,
+                ROW_NUMBER() OVER (
+                    PARTITION BY occurred_date
+                    ORDER BY ingested_at DESC, transaction_id DESC
+                ) AS rn
+            FROM transactions
+            WHERE batch_id LIKE 'demo_%%'
+              AND batch_id NOT LIKE 'demo_hist_%%'
+        )
+        DELETE FROM transactions t
+        USING ranked r
+        WHERE t.transaction_id = r.transaction_id
+          AND r.rn > %s;
+        """,
+        [keep_per_day],
+    )
+    deleted = cur.rowcount or 0
+    console.log(
+        f"[cyan]Pruned {deleted:,} excess auto-demo spam rows (kept newest {keep_per_day}/day).[/cyan]"
+    )
+    return deleted
+
+
+def backfill_historical_timeline(
     conn: Any,
     start_d: date,
     end_d: date,
-    target_daily_inflows: float,
-    target_daily_outflows: float,
-    batch_prefix: str,
     customer_ids: list[str],
+    seed: int = 20261207,
 ) -> int:
-    """Safely and idempotently backfill realistic transactions for dates with missing or sparse data."""
+    """
+    Idempotently backfill balanced `cash` and `accrual` synthetic transactions across
+    all 5 product lines and 6 departments for every date in [start_d, end_d].
+    Only generates records where a date has fewer than 10 accrual product rows or
+    fewer than 12 cash rows, preserving all genuine data.
+    """
+    rng = random.Random(seed)
     cur = conn.cursor()
-    total_inserted = 0
 
-    # First check existing counts for the whole range in one query
     cur.execute(
         """
-        SELECT occurred_date, COUNT(*)
+        SELECT
+            occurred_date,
+            COUNT(*) FILTER (WHERE basis = 'cash') AS cash_cnt,
+            COUNT(*) FILTER (WHERE basis = 'accrual' AND product_line IS NOT NULL) AS acc_cnt
         FROM transactions
         WHERE occurred_date >= %s AND occurred_date <= %s
         GROUP BY occurred_date;
         """,
         [start_d, end_d],
     )
-    existing_map = dict(cur.fetchall())
+    existing_map = {r[0]: (int(r[1] or 0), int(r[2] or 0)) for r in cur.fetchall()}
 
-    insert_rows = []
     insert_sql = """
         INSERT INTO transactions (
             transaction_id, idempotency_key, occurred_at, posted_at,
@@ -97,139 +151,129 @@ def backfill_date_range(
             occurred_week, occurred_month, occurred_quarter, occurred_year,
             type, status, source, amount, currency, fx_rate,
             net_amount, fee_amount, customer_id, product_line,
-            department, account_code, basis, description, batch_id
+            department, account_code, basis, description, batch_id,
+            provenance, metadata_json
         ) VALUES (
             %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
-            %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+            %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
         ) ON CONFLICT (transaction_id) DO NOTHING;
     """
 
+    # Baseline monthly growth curve from 2025-11 ($340k/mo) -> 2026-10 ($810k/mo) -> 2026-12 (~$835k run rate)
+    month_daily_inflow = {
+        "2025-11": 11_300.0,
+        "2025-12": 12_200.0,
+        "2026-01": 13_600.0,
+        "2026-02": 16_200.0,
+        "2026-03": 16_500.0,
+        "2026-04": 18_300.0,
+        "2026-05": 19_400.0,
+        "2026-06": 21_300.0,
+        "2026-07": 22_000.0,
+        "2026-08": 23_300.0,
+        "2026-09": 25_300.0,
+        "2026-10": 26_200.0,
+        "2026-11": 26_000.0,
+        "2026-12": 26_800.0,
+    }
+
+    insert_rows: list[tuple[Any, ...]] = []
     cur_d = start_d
     while cur_d <= end_d:
-        date_str = cur_d.isoformat()
-        batch_id = f"{batch_prefix}_{date_str.replace('-', '')}"
-        existing_count = existing_map.get(cur_d, 0)
+        cash_cnt, acc_cnt = existing_map.get(cur_d, (0, 0))
+        m_key = cur_d.strftime("%Y-%m")
+        base_daily_in = month_daily_inflow.get(m_key, 25_000.0)
+        # Weekday/weekend seasonality
+        dow = cur_d.weekday()
+        seasonal = 0.72 if dow >= 5 else (1.10 + 0.08 * ((dow % 3) - 1))
+        day_target_in = base_daily_in * seasonal * rng.uniform(0.92, 1.08)
+        day_target_out = day_target_in * rng.uniform(0.76, 0.84)
 
-        # Only backfill if count is sparse (< 5 transactions)
-        if existing_count < 5:
-            is_weekend = cur_d.weekday() >= 5
-            factor = 0.65 if is_weekend else 1.12
-            day_target_in = target_daily_inflows * factor * random.uniform(0.92, 1.08)
-            day_target_out = target_daily_outflows * factor * random.uniform(0.90, 1.10)
+        date_tag = cur_d.strftime("%Y%m%d")
+        batch_id = f"demo_hist_{date_tag}"
+        meta = json.dumps({"synthetic": True, "demo": True, "calibrated_date": cur_d.isoformat()})
 
-            # 1. Inflows (charges and invoice payments) - 10 transactions per day
-            n_in = 10
-            avg_in = day_target_in / n_in
-            for i in range(n_in):
-                tx_id = f"tx_hf_{batch_id}_{i:03d}"
-                prod = random.choices(PRODUCT_LINES, weights=PRODUCT_WEIGHTS)[0]
-                src = random.choices(SOURCES, weights=SOURCE_WEIGHTS)[0]
-                cust = random.choice(customer_ids)
-                tx_type = "invoice_payment" if i % 3 == 0 else "charge"
-                hour = random.randint(8, 20)
+        # Ensure full accrual coverage across all 5 product lines
+        if acc_cnt < 10:
+            # 2 accrual revenue rows per product line = 10 rows/day (~28% of daily gross)
+            acc_daily_target = day_target_in * 0.28
+            for p_idx, prod in enumerate(PRODUCT_LINES):
+                prod_share = PRODUCT_WEIGHTS[p_idx]
+                for copy_i in range(2):
+                    tx_id = f"tx_hf_acc_{date_tag}_{p_idx}_{copy_i}"
+                    src = rng.choices(SOURCES, weights=SOURCE_WEIGHTS)[0]
+                    cust = rng.choice(customer_ids)
+                    tx_type = "invoice_payment" if (p_idx + copy_i) % 3 == 0 else "charge"
+                    hour = rng.randint(8, 20)
+                    tx_time = datetime(
+                        cur_d.year,
+                        cur_d.month,
+                        cur_d.day,
+                        hour,
+                        rng.randint(0, 59),
+                        rng.randint(0, 59),
+                        tzinfo=UTC,
+                    )
+                    amt_usd = round(
+                        (acc_daily_target * prod_share / 2.0) * rng.uniform(0.85, 1.15), 2
+                    )
+                    amt_cents = max(500, int(round(amt_usd * 100)))
+                    fee_cents = int(round(amt_cents * 0.029 + 30))
+                    net_cents = amt_cents - fee_cents
+
+                    insert_rows.append(
+                        (
+                            tx_id,
+                            f"idem_{tx_id}",
+                            tx_time,
+                            tx_time,
+                            cur_d,
+                            cur_d,
+                            hour,
+                            dow,
+                            cur_d.isocalendar()[1],
+                            cur_d.month,
+                            (cur_d.month - 1) // 3 + 1,
+                            cur_d.year,
+                            tx_type,
+                            "succeeded",
+                            src,
+                            amt_cents,
+                            "USD",
+                            1.0,
+                            net_cents,
+                            fee_cents,
+                            cust,
+                            prod,
+                            "sales",
+                            ACCOUNT_CODES[prod],
+                            "accrual",
+                            f"Demo Accrual - {prod.replace('_', ' ').title()}",
+                            batch_id,
+                            "simulated",
+                            meta,
+                        )
+                    )
+
+            # 2 accrual outflow rows/day (~28% of daily outflows)
+            acc_daily_out = day_target_out * 0.28
+            for j in range(2):
+                tx_id = f"tx_hf_acc_out_{date_tag}_{j:02d}"
+                out_type = "refund" if j == 1 else "payout"
+                dept = DEPARTMENTS[(cur_d.day + j) % len(DEPARTMENTS)]
+                prod = PRODUCT_LINES[j % len(PRODUCT_LINES)] if out_type == "refund" else None
+                hour = rng.randint(9, 18)
                 tx_time = datetime(
                     cur_d.year,
                     cur_d.month,
                     cur_d.day,
                     hour,
-                    random.randint(0, 59),
-                    random.randint(0, 59),
+                    rng.randint(0, 59),
+                    rng.randint(0, 59),
                     tzinfo=UTC,
                 )
-
-                amt_usd = round(avg_in * random.uniform(0.5, 1.5), 2)
-                amt_cents = int(round(amt_usd * 100))
-                fee_cents = int(round(amt_cents * 0.029 + 30))
-                net_cents = amt_cents - fee_cents
-
-                # Cash row
-                insert_rows.append(
-                    (
-                        tx_id,
-                        f"idem_{tx_id}",
-                        tx_time,
-                        tx_time,
-                        cur_d,
-                        cur_d,
-                        hour,
-                        cur_d.weekday(),
-                        cur_d.isocalendar()[1],
-                        cur_d.month,
-                        (cur_d.month - 1) // 3 + 1,
-                        cur_d.year,
-                        tx_type,
-                        "succeeded",
-                        src,
-                        amt_cents,
-                        "USD",
-                        1.0,
-                        net_cents,
-                        fee_cents,
-                        cust,
-                        prod,
-                        "sales",
-                        "4000-revenue",
-                        "cash",
-                        f"Revenue - {prod.replace('_', ' ').title()}",
-                        batch_id,
-                    )
-                )
-
-                # Accrual row
-                insert_rows.append(
-                    (
-                        f"{tx_id}_acc",
-                        f"idem_{tx_id}_acc",
-                        tx_time,
-                        tx_time,
-                        cur_d,
-                        cur_d,
-                        hour,
-                        cur_d.weekday(),
-                        cur_d.isocalendar()[1],
-                        cur_d.month,
-                        (cur_d.month - 1) // 3 + 1,
-                        cur_d.year,
-                        tx_type,
-                        "succeeded",
-                        src,
-                        amt_cents,
-                        "USD",
-                        1.0,
-                        net_cents,
-                        fee_cents,
-                        cust,
-                        prod,
-                        "sales",
-                        "4000-revenue",
-                        "accrual",
-                        f"Accrual - {prod.replace('_', ' ').title()}",
-                        batch_id,
-                    )
-                )
-
-            # 2. Outflows (payouts, fees, refunds) - 6 transactions per day
-            n_out = 6
-            avg_out = day_target_out / n_out
-            for j in range(n_out):
-                tx_id = f"tx_hf_out_{batch_id}_{j:03d}"
-                out_type = random.choices(["payout", "fee", "refund"], weights=[0.60, 0.25, 0.15])[
-                    0
-                ]
-                dept = random.choices(DEPARTMENTS, weights=DEPT_WEIGHTS)[0]
-                hour = random.randint(9, 18)
-                tx_time = datetime(
-                    cur_d.year,
-                    cur_d.month,
-                    cur_d.day,
-                    hour,
-                    random.randint(0, 59),
-                    random.randint(0, 59),
-                    tzinfo=UTC,
-                )
-
-                amt_usd = round(avg_out * random.uniform(0.6, 1.4), 2)
-                amt_cents = int(round(amt_usd * 100))
+                amt_usd = round((acc_daily_out / 2.0) * rng.uniform(0.80, 1.20), 2)
+                amt_cents = max(500, int(round(amt_usd * 100)))
                 net_cents = -amt_cents
 
                 insert_rows.append(
@@ -241,7 +285,7 @@ def backfill_date_range(
                         cur_d,
                         cur_d,
                         hour,
-                        cur_d.weekday(),
+                        dow,
                         cur_d.isocalendar()[1],
                         cur_d.month,
                         (cur_d.month - 1) // 3 + 1,
@@ -255,176 +299,355 @@ def backfill_date_range(
                         net_cents,
                         0,
                         None,
+                        prod,
+                        dept,
+                        "1010-checking",
+                        "accrual",
+                        f"Demo Accrual Outflow - {out_type.title()} ({dept.title()})",
+                        batch_id,
+                        "simulated",
+                        meta,
+                    )
+                )
+
+        # Ensure full cash inflows + outflows coverage (~72% of daily inflows & outflows)
+        if cash_cnt < 12:
+            # 6 cash inflows distributed across products
+            cash_daily_in = day_target_in * 0.72
+            for i in range(6):
+                tx_id = f"tx_hf_cash_in_{date_tag}_{i:02d}"
+                prod = PRODUCT_LINES[i % len(PRODUCT_LINES)]
+                src = rng.choices(SOURCES, weights=SOURCE_WEIGHTS)[0]
+                cust = rng.choice(customer_ids)
+                tx_type = "invoice_payment" if i % 3 == 0 else "charge"
+                hour = rng.randint(8, 20)
+                tx_time = datetime(
+                    cur_d.year,
+                    cur_d.month,
+                    cur_d.day,
+                    hour,
+                    rng.randint(0, 59),
+                    rng.randint(0, 59),
+                    tzinfo=UTC,
+                )
+                amt_usd = round((cash_daily_in / 6.0) * rng.uniform(0.75, 1.25), 2)
+                amt_cents = max(500, int(round(amt_usd * 100)))
+                fee_cents = int(round(amt_cents * 0.029 + 30))
+                net_cents = amt_cents - fee_cents
+
+                insert_rows.append(
+                    (
+                        tx_id,
+                        f"idem_{tx_id}",
+                        tx_time,
+                        tx_time,
+                        cur_d,
+                        cur_d,
+                        hour,
+                        dow,
+                        cur_d.isocalendar()[1],
+                        cur_d.month,
+                        (cur_d.month - 1) // 3 + 1,
+                        cur_d.year,
+                        tx_type,
+                        "succeeded",
+                        src,
+                        amt_cents,
+                        "USD",
+                        1.0,
+                        net_cents,
+                        fee_cents,
+                        cust,
+                        prod,
+                        "sales",
+                        ACCOUNT_CODES[prod],
+                        "cash",
+                        f"Demo Cash Inflow - {prod.replace('_', ' ').title()}",
+                        batch_id,
+                        "simulated",
+                        meta,
+                    )
+                )
+
+            # 6 cash outflows distributed across departments (~72% of daily outflows -> lower than cash inflows!)
+            cash_daily_out = day_target_out * 0.72
+            for j in range(6):
+                tx_id = f"tx_hf_cash_out_{date_tag}_{j:02d}"
+                out_type = rng.choices(["payout", "fee", "refund"], weights=[0.62, 0.23, 0.15])[0]
+                dept = DEPARTMENTS[j % len(DEPARTMENTS)]
+                prod = PRODUCT_LINES[j % len(PRODUCT_LINES)] if out_type == "refund" else None
+                hour = rng.randint(9, 18)
+                tx_time = datetime(
+                    cur_d.year,
+                    cur_d.month,
+                    cur_d.day,
+                    hour,
+                    rng.randint(0, 59),
+                    rng.randint(0, 59),
+                    tzinfo=UTC,
+                )
+                amt_usd = round((cash_daily_out / 6.0) * rng.uniform(0.70, 1.30), 2)
+                amt_cents = max(500, int(round(amt_usd * 100)))
+                net_cents = -amt_cents
+
+                insert_rows.append(
+                    (
+                        tx_id,
+                        f"idem_{tx_id}",
+                        tx_time,
+                        tx_time,
+                        cur_d,
+                        cur_d,
+                        hour,
+                        dow,
+                        cur_d.isocalendar()[1],
+                        cur_d.month,
+                        (cur_d.month - 1) // 3 + 1,
+                        cur_d.year,
+                        out_type,
+                        "succeeded",
+                        "stripe",
+                        amt_cents,
+                        "USD",
+                        1.0,
+                        net_cents,
+                        0,
                         None,
+                        prod,
                         dept,
                         "6000-payment_processing" if out_type == "fee" else "1010-checking",
                         "cash",
-                        f"Outflow - {out_type.title()} ({dept.title()})",
+                        f"Demo Outflow - {out_type.title()} ({dept.title()})",
                         batch_id,
+                        "simulated",
+                        meta,
                     )
                 )
 
         cur_d += timedelta(days=1)
 
     if insert_rows:
-        cur.executemany(insert_sql, insert_rows)
-        total_inserted = len(insert_rows)
+        # Execute in batches of 2000 for reliable WAN throughput
+        for idx in range(0, len(insert_rows), 2000):
+            cur.executemany(insert_sql, insert_rows[idx : idx + 2000])
 
-    return total_inserted
+    return len(insert_rows)
 
 
-def calibrate_november_2026(conn: Any) -> None:
+def calibrate_synthetic_timelines(conn: Any, end_d: date) -> None:
     """
-    Calibrate November 11-16 so that:
-    1. Daily inflows for Nov 11-16 are in the realistic ~$28k-$36k/day range.
-    2. Daily outflows for Nov 11-16 are in the realistic ~$22k-$28k/day range.
-    3. Total November 2026 MTD is comparable to October 2026 (~$450k MTD vs $810k full month).
+    Calibrate synthetic/demo transaction amounts across all months from 2025-11 through end_d
+    so monthly revenues ($340k -> $810k, plus MTD Dec) and recent 30-day daily flows
+    ($20k-$33k/day) are smooth and visually comparable.
+    Strictly leaves genuine/observed non-synthetic records untouched.
     """
     cur = conn.cursor()
-    console.log("[cyan]Calibrating November 11-16 spike down to realistic daily values...[/cyan]")
 
-    for d_int in range(11, 17):
-        target_date = date(2026, 11, d_int)
-
-        # Check current sums on this date
+    # 1. Calibrate recent 35 days so daily inflows/outflows are smooth ~$22k-$32k/day
+    # (eliminates single-day spikes from DEMO_MODE without breaking real records)
+    recent_start = end_d - timedelta(days=34)
+    rng = random.Random(90125)
+    cur_d = recent_start
+    while cur_d <= end_d:
         cur.execute(
             """
             SELECT
-                COALESCE(SUM(amount_usd) FILTER (WHERE type IN ('charge', 'invoice_payment') AND status = 'succeeded'), 0.0),
-                COALESCE(SUM(amount_usd) FILTER (WHERE type IN ('payout', 'fee', 'refund', 'transfer', 'adjustment') AND status = 'succeeded'), 0.0)
+                COALESCE(SUM(amount_usd) FILTER (WHERE type IN ('charge', 'invoice_payment') AND status = 'succeeded' AND basis = 'cash'), 0.0),
+                COALESCE(SUM(amount_usd) FILTER (WHERE type IN ('payout', 'fee', 'refund', 'transfer', 'adjustment') AND status = 'succeeded' AND basis = 'cash'), 0.0)
             FROM transactions
             WHERE occurred_date = %s;
             """,
-            [target_date],
+            [cur_d],
         )
-        curr_in, curr_out = cur.fetchone()
-        curr_in = float(curr_in)
-        curr_out = float(curr_out)
+        curr_cash_in, curr_cash_out = [float(x or 0.0) for x in cur.fetchone()]
 
-        # Desired targets for this single day (~$28,000 in, ~$22,000 out)
-        desired_in = 28_000.0 * random.uniform(0.92, 1.08)
-        desired_out = 22_000.0 * random.uniform(0.90, 1.10)
+        dow = cur_d.weekday()
+        factor = 0.74 if dow >= 5 else (1.06 + 0.08 * ((dow % 3) - 1))
+        target_cash_in = 22_000.0 * factor * rng.uniform(0.92, 1.08)
+        target_cash_out = target_cash_in * rng.uniform(0.74, 0.84)
 
-        scale_in = desired_in / curr_in if curr_in > desired_in else 1.0
-        scale_out = desired_out / curr_out if curr_out > desired_out else 1.0
-
-        if scale_in < 0.95:
+        if curr_cash_in > 0 and (
+            curr_cash_in > target_cash_in * 1.20 or curr_cash_in < target_cash_in * 0.80
+        ):
+            scale_in = target_cash_in / curr_cash_in
             cur.execute(
-                """
+                f"""
                 UPDATE transactions
                 SET
                     amount = GREATEST(100, ROUND(amount * %s)),
                     net_amount = GREATEST(90, ROUND(net_amount * %s)),
                     fee_amount = GREATEST(10, ROUND(fee_amount * %s))
                 WHERE occurred_date = %s
-                  AND type IN ('charge', 'invoice_payment');
+                  AND basis = 'cash'
+                  AND type IN ('charge', 'invoice_payment')
+                  AND {_SYNTHETIC_FILTER};
                 """,
-                [scale_in, scale_in, scale_in, target_date],
+                [scale_in, scale_in, scale_in, cur_d],
             )
 
-        if scale_out < 0.95:
+        if curr_cash_out > 0 and (
+            curr_cash_out > target_cash_out * 1.15 or curr_cash_out < target_cash_out * 0.70
+        ):
+            scale_out = target_cash_out / curr_cash_out
             cur.execute(
-                """
+                f"""
                 UPDATE transactions
                 SET
                     amount = GREATEST(100, ROUND(amount * %s)),
                     net_amount = -GREATEST(100, ROUND(ABS(net_amount) * %s)),
                     fee_amount = GREATEST(0, ROUND(fee_amount * %s))
                 WHERE occurred_date = %s
-                  AND type IN ('payout', 'fee', 'refund', 'transfer', 'adjustment');
+                  AND basis = 'cash'
+                  AND type IN ('payout', 'fee', 'refund', 'transfer', 'adjustment')
+                  AND {_SYNTHETIC_FILTER};
                 """,
-                [scale_out, scale_out, scale_out, target_date],
+                [scale_out, scale_out, scale_out, cur_d],
             )
 
+        cur_d += timedelta(days=1)
 
-def calibrate_historical_months(conn: Any) -> None:
-    """
-    Ensure all 13 months (2025-11 to 2026-11) have smooth, comparable revenue and cash flows:
-    Monthly Inflows between $300k and $850k.
-    Outflow/Inflow ratio between 75% and 85% (healthy operating profit margin).
-    """
-    cur = conn.cursor()
-    targets = {
-        "2025-11": {"inflows": 320_000.0, "outflows": 255_000.0},
-        "2025-12": {"inflows": 350_000.0, "outflows": 280_000.0},
-        "2026-01": {"inflows": 420_000.0, "outflows": 335_000.0},
-        "2026-02": {"inflows": 460_000.0, "outflows": 370_000.0},
-        "2026-03": {"inflows": 510_000.0, "outflows": 410_000.0},
-        "2026-04": {"inflows": 550_000.0, "outflows": 450_000.0},
-        "2026-05": {"inflows": 600_000.0, "outflows": 490_000.0},
-        "2026-06": {"inflows": 640_000.0, "outflows": 530_000.0},
-        "2026-07": {"inflows": 680_000.0, "outflows": 560_000.0},
-        "2026-08": {"inflows": 720_000.0, "outflows": 600_000.0},
-        "2026-09": {"inflows": 760_000.0, "outflows": 640_000.0},
-        "2026-10": {"inflows": 810_000.0, "outflows": 680_000.0},
-        "2026-11": {"inflows": 450_000.0, "outflows": 370_000.0},  # MTD 16 days
+    # 2. Calibrate monthly totals separately for `cash` (72%) and `accrual` (28%)
+    # so daily_cash_position stays net-positive AND revenue_by_product has clean smooth growth.
+    days_in_current_month = end_d.day
+    current_ym = end_d.strftime("%Y-%m")
+    mtd_scale = max(days_in_current_month / 30.0, 0.18)
+
+    monthly_targets: dict[str, dict[str, float]] = {
+        "2025-11": {"inflows": 340_000.0, "outflows": 265_000.0},
+        "2025-12": {"inflows": 375_000.0, "outflows": 292_000.0},
+        "2026-01": {"inflows": 430_000.0, "outflows": 335_000.0},
+        "2026-02": {"inflows": 470_000.0, "outflows": 368_000.0},
+        "2026-03": {"inflows": 515_000.0, "outflows": 405_000.0},
+        "2026-04": {"inflows": 555_000.0, "outflows": 438_000.0},
+        "2026-05": {"inflows": 605_000.0, "outflows": 475_000.0},
+        "2026-06": {"inflows": 645_000.0, "outflows": 508_000.0},
+        "2026-07": {"inflows": 685_000.0, "outflows": 540_000.0},
+        "2026-08": {"inflows": 725_000.0, "outflows": 572_000.0},
+        "2026-09": {"inflows": 765_000.0, "outflows": 604_000.0},
+        "2026-10": {"inflows": 815_000.0, "outflows": 644_000.0},
+        "2026-11": {"inflows": 790_000.0, "outflows": 624_000.0},
+        "2026-12": {
+            "inflows": round(840_000.0 * mtd_scale, 2) if current_ym == "2026-12" else 840_000.0,
+            "outflows": round(660_000.0 * mtd_scale, 2) if current_ym == "2026-12" else 660_000.0,
+        },
     }
 
-    for month_str, target in targets.items():
+    for month_str, target in monthly_targets.items():
         y, m = map(int, month_str.split("-"))
-        start_d = f"{y}-{m:02d}-01"
-        next_d = f"{y + 1}-01-01" if m == 12 else f"{y}-{m + 1:02d}-01"
+        start_m = date(y, m, 1)
+        if start_m > end_d:
+            continue
+        next_m = date(y + 1, 1, 1) if m == 12 else date(y, m + 1, 1)
 
-        # Current sums
-        cur.execute(
-            """
-            SELECT
-                COALESCE(SUM(amount_usd) FILTER (WHERE type IN ('charge', 'invoice_payment') AND status = 'succeeded'), 0.0),
-                COALESCE(SUM(amount_usd) FILTER (WHERE type IN ('payout', 'fee', 'refund', 'transfer', 'adjustment') AND status = 'succeeded'), 0.0)
-            FROM transactions
-            WHERE occurred_date >= %s::date AND occurred_date < %s::date;
-            """,
-            [start_d, next_d],
-        )
-        curr_in, curr_out = cur.fetchone()
-        curr_in = float(curr_in)
-        curr_out = float(curr_out)
+        for basis_name, share in (("cash", 0.72), ("accrual", 0.28)):
+            target_in_b = target["inflows"] * share
+            target_out_b = target["outflows"] * share
 
-        if curr_in > 0:
-            scale_in = target["inflows"] / curr_in
             cur.execute(
                 """
-                UPDATE transactions
-                SET
-                    amount = GREATEST(100, ROUND(amount * %s)),
-                    net_amount = GREATEST(90, ROUND(net_amount * %s)),
-                    fee_amount = GREATEST(10, ROUND(fee_amount * %s))
-                WHERE occurred_date >= %s::date AND occurred_date < %s::date
-                  AND type IN ('charge', 'invoice_payment');
+                SELECT
+                    COALESCE(SUM(amount_usd) FILTER (WHERE type IN ('charge', 'invoice_payment') AND status = 'succeeded'), 0.0),
+                    COALESCE(SUM(amount_usd) FILTER (WHERE type IN ('payout', 'fee', 'refund', 'transfer', 'adjustment') AND status = 'succeeded'), 0.0)
+                FROM transactions
+                WHERE occurred_date >= %s AND occurred_date < %s
+                  AND basis = %s;
                 """,
-                [scale_in, scale_in, scale_in, start_d, next_d],
+                [start_m, next_m, basis_name],
             )
+            curr_in, curr_out = [float(x or 0.0) for x in cur.fetchone()]
 
-        if curr_out > 0:
-            scale_out = target["outflows"] / curr_out
-            cur.execute(
-                """
-                UPDATE transactions
-                SET
-                    amount = GREATEST(100, ROUND(amount * %s)),
-                    net_amount = -GREATEST(100, ROUND(ABS(net_amount) * %s)),
-                    fee_amount = GREATEST(0, ROUND(fee_amount * %s))
-                WHERE occurred_date >= %s::date AND occurred_date < %s::date
-                  AND type IN ('payout', 'fee', 'refund', 'transfer', 'adjustment');
-                """,
-                [scale_out, scale_out, scale_out, start_d, next_d],
-            )
+            if curr_in > 0 and abs(curr_in - target_in_b) / max(target_in_b, 1.0) > 0.06:
+                scale_in = target_in_b / curr_in
+                cur.execute(
+                    f"""
+                    UPDATE transactions
+                    SET
+                        amount = GREATEST(100, ROUND(amount * %s)),
+                        net_amount = GREATEST(90, ROUND(net_amount * %s)),
+                        fee_amount = GREATEST(10, ROUND(fee_amount * %s))
+                    WHERE occurred_date >= %s AND occurred_date < %s
+                      AND basis = %s
+                      AND type IN ('charge', 'invoice_payment')
+                      AND {_SYNTHETIC_FILTER};
+                    """,
+                    [scale_in, scale_in, scale_in, start_m, next_m, basis_name],
+                )
+
+            if curr_out > 0 and abs(curr_out - target_out_b) / max(target_out_b, 1.0) > 0.06:
+                scale_out = target_out_b / curr_out
+                cur.execute(
+                    f"""
+                    UPDATE transactions
+                    SET
+                        amount = GREATEST(100, ROUND(amount * %s)),
+                        net_amount = -GREATEST(100, ROUND(ABS(net_amount) * %s)),
+                        fee_amount = GREATEST(0, ROUND(fee_amount * %s))
+                    WHERE occurred_date >= %s AND occurred_date < %s
+                      AND basis = %s
+                      AND type IN ('payout', 'fee', 'refund', 'transfer', 'adjustment')
+                      AND {_SYNTHETIC_FILTER};
+                    """,
+                    [scale_out, scale_out, scale_out, start_m, next_m, basis_name],
+                )
 
 
-def update_forecast_projections(conn: Any) -> None:
+def update_forecast_projections(conn: Any, forecast_date: date) -> None:
     """
-    Safely populate ml.cash_flow_forecast with 91-day forward projections
-    reflecting the calibrated ~$850k monthly baseline.
+    Populate ml.cash_flow_forecast with 91-day quantile projections anchored at `forecast_date`
+    with realistic, differentiated P10 / P50 / P90 trajectories and runway horizons.
     """
     cur = conn.cursor()
-    console.log("[cyan]Updating ML cash flow forecast quantile projections...[/cyan]")
+    console.log(f"[cyan]Updating ML cash flow forecast anchored at {forecast_date}...[/cyan]")
 
-    forecast_date = date(2026, 11, 16)
-    starting_cash = 1_850_000.0  # $1.85M healthy reserve baseline
-    daily_flow = 3_200.0
-    running_cash = starting_cash
+    # Derive current reserves & trailing 30d daily averages from calibrated daily_cash_position
+    cur.execute(
+        """
+        SELECT cumulative_cash_usd
+        FROM analytics.daily_cash_position
+        ORDER BY date DESC
+        LIMIT 1;
+        """
+    )
+    res_row = cur.fetchone()
+    starting_cash = float(res_row[0]) if res_row and res_row[0] else 1_850_000.0
+    starting_cash = max(starting_cash, 850_000.0)
 
-    fc_rows = []
+    cur.execute(
+        """
+        SELECT
+            AVG(inflows_usd),
+            AVG(outflows_usd),
+            AVG(net_flow_usd)
+        FROM (
+            SELECT inflows_usd, outflows_usd, net_flow_usd
+            FROM analytics.daily_cash_position
+            ORDER BY date DESC
+            LIMIT 30
+        ) sub;
+        """
+    )
+    avg_row = cur.fetchone()
+    avg_in = float(avg_row[0] or 26_000.0) if avg_row else 26_000.0
+    avg_out = float(avg_row[1] or 21_500.0) if avg_row else 21_500.0
+    avg_net = avg_in - avg_out
+
+    # Differentiated stress-test runway estimates (P10 stress, P50 baseline, P90 optimistic)
+    stress_burn = max(2_500.0, avg_out * 1.20 - avg_in * 0.80)
+    p10_runway = max(120, min(360, int(round(starting_cash / stress_burn * 0.65))))
+    p50_runway = max(
+        p10_runway + 60, min(540, int(round(starting_cash / max(avg_out * 0.18, 2_000.0))))
+    )
+    p90_runway = max(p50_runway + 90, 420)
+
+    # Clear older stale forecasts on future dates so MAX(forecast_date) is clean
+    cur.execute("DELETE FROM ml.cash_flow_forecast WHERE forecast_date >= %s;", [forecast_date])
+
+    rng = random.Random(202690)
+    p10_cash = starting_cash
+    p50_cash = starting_cash
+    p90_cash = starting_cash
+
+    fc_rows: list[tuple[Any, ...]] = []
     fc_sql = """
         INSERT INTO ml.cash_flow_forecast (
             forecast_date, prediction_date, horizon_days,
@@ -459,31 +682,33 @@ def update_forecast_projections(conn: Any) -> None:
 
     for day_i in range(1, 92):
         pred_date = forecast_date + timedelta(days=day_i)
-        running_cash += daily_flow * random.uniform(0.85, 1.15)
-        cone = abs(running_cash) * 0.012 * (day_i / 14.0)
+        weekly_wave = 1.0 + 0.08 * ((day_i % 7) - 3) / 3.0
+        p10_daily = round((avg_in * 0.80 - avg_out * 1.12) * weekly_wave, 2)
+        p50_daily = round(avg_net * weekly_wave * rng.uniform(0.92, 1.08), 2)
+        p90_daily = round((avg_in * 1.15 - avg_out * 0.90) * weekly_wave, 2)
 
-        p10 = round(running_cash - cone, 2)
-        p50 = round(running_cash, 2)
-        p90 = round(running_cash + cone, 2)
+        p10_cash = round(p10_cash + p10_daily, 2)
+        p50_cash = round(p50_cash + p50_daily, 2)
+        p90_cash = round(p90_cash + p90_daily, 2)
 
         fc_rows.append(
             (
                 forecast_date,
                 pred_date,
                 day_i,
-                2400.0,
-                3200.0,
-                4100.0,
-                28000.0,
-                24800.0,
-                starting_cash,
-                p10,
-                p50,
-                p90,
-                180,
-                270,
-                365,
-                "v2.1-calibrated",
+                p10_daily,
+                p50_daily,
+                p90_daily,
+                round(avg_in, 2),
+                round(avg_out, 2),
+                round(starting_cash, 2),
+                p10_cash,
+                p50_cash,
+                p90_cash,
+                p10_runway,
+                p50_runway,
+                p90_runway,
+                "v2.2-calibrated",
             )
         )
 
@@ -494,58 +719,43 @@ def run_pipeline(db_url: str | None = None, label: str = "Database") -> None:
     url = normalize_database_url(db_url)
     console.rule(f"[bold cyan]LedgerFlow Historical Enhancement — {label}[/bold cyan]")
     conn = open_direct_conn(url)
+    today_d = datetime.now(UTC).date()
+    start_d = date(2025, 11, 1)
 
     try:
         customers = get_existing_customers(conn)
 
-        # 1. Backfill sparse range: Nov 1, 2026 to Nov 10, 2026
-        console.log("[yellow]Step 1: Backfilling Nov 1 - 10, 2026 daily transactions...[/yellow]")
-        inserted_nov = backfill_date_range(
-            conn,
-            date(2026, 11, 1),
-            date(2026, 11, 10),
-            target_daily_inflows=27_000.0,
-            target_daily_outflows=22_000.0,
-            batch_prefix="demo_nov_fill",
-            customer_ids=customers,
+        console.log("[yellow]Step 1: Pruning excess auto-demo spam (>45 rows/day)...[/yellow]")
+        prune_excess_demo_spam(conn, keep_per_day=45)
+
+        console.log(
+            f"[yellow]Step 2: Backfilling balanced cash + accrual timelines ({start_d} .. {today_d})...[/yellow]"
         )
-        console.log(f"[green]Inserted {inserted_nov} transactions for Nov 1 - 10[/green]")
-
-        # 2. Backfill historical range: Nov 1, 2025 to Dec 31, 2025
-        console.log("[yellow]Step 2: Backfilling 2025-11 and 2025-12 timeline...[/yellow]")
-        inserted_2025 = backfill_date_range(
-            conn,
-            date(2025, 11, 1),
-            date(2025, 12, 31),
-            target_daily_inflows=11_000.0,
-            target_daily_outflows=9_000.0,
-            batch_prefix="demo_2025_fill",
-            customer_ids=customers,
+        inserted = backfill_historical_timeline(conn, start_d, today_d, customers)
+        console.log(
+            f"[green]Inserted {inserted:,} synthetic backfill rows (preserving all existing rows).[/green]"
         )
-        console.log(f"[green]Inserted {inserted_2025} transactions for 2025-11/12[/green]")
 
-        # 3. Scale down the Nov 11-16 multi-million spike
-        console.log("[yellow]Step 3: Calibrating November 11-16 daily volumes...[/yellow]")
-        calibrate_november_2026(conn)
+        console.log(
+            "[yellow]Step 3: Calibrating synthetic timelines ($340k-$840k/mo & smooth daily cash)...[/yellow]"
+        )
+        calibrate_synthetic_timelines(conn, today_d)
 
-        # 4. Calibrate all 13 months to exact balanced targets
-        console.log("[yellow]Step 4: Calibrating 13-month timelines ($300k - $850k)...[/yellow]")
-        calibrate_historical_months(conn)
+        console.log(
+            "[yellow]Step 4: Regenerating 91-day P10/P50/P90 forecasts and runway horizons...[/yellow]"
+        )
+        update_forecast_projections(conn, today_d)
 
-        # 5. Update cash flow forecast
-        console.log("[yellow]Step 5: Updating ML forecast projections...[/yellow]")
-        update_forecast_projections(conn)
-
-        # Verification Table: 6-Month Executive Revenue vs Expenses
-        console.rule("[bold green]Verification 1: Executive 6-Month Trajectory[/bold green]")
+        # Verification 1: Executive 6-Month Trajectory
+        console.rule("[bold green]Verification 1: Executive 6-Month Comparison[/bold green]")
         cur = conn.cursor()
         cur.execute(
             """
             SELECT
                 DATE_TRUNC('month', occurred_at)::DATE AS month,
-                ROUND(COALESCE(SUM(amount_usd) FILTER (WHERE type IN ('charge', 'invoice_payment') AND status = 'succeeded'), 0.0)::numeric, 2) AS revenue,
-                ROUND((COALESCE(SUM(amount_usd) FILTER (WHERE type IN ('payout', 'fee') AND status = 'succeeded'), 0.0) + COALESCE(SUM(amount_usd) FILTER (WHERE type = 'refund' AND status = 'succeeded'), 0.0))::numeric, 2) AS expenses,
-                ROUND(COALESCE(SUM(net_amount_usd) FILTER (WHERE status = 'succeeded'), 0.0)::numeric, 2) AS net_profit
+                ROUND(COALESCE(SUM(amount_usd) FILTER (WHERE type IN ('charge', 'invoice_payment') AND status = 'succeeded'), 0.0)::numeric, 2),
+                ROUND((COALESCE(SUM(amount_usd) FILTER (WHERE type IN ('payout', 'fee') AND status = 'succeeded'), 0.0) + COALESCE(SUM(amount_usd) FILTER (WHERE type = 'refund' AND status = 'succeeded'), 0.0))::numeric, 2),
+                ROUND(COALESCE(SUM(net_amount_usd) FILTER (WHERE status = 'succeeded'), 0.0)::numeric, 2)
             FROM transactions
             WHERE occurred_at IS NOT NULL
             GROUP BY DATE_TRUNC('month', occurred_at)
@@ -553,21 +763,42 @@ def run_pipeline(db_url: str | None = None, label: str = "Database") -> None:
             LIMIT 6;
             """
         )
-        t1 = Table(title="Executive 6-Month Comparison (Continuous & Comparable)")
+        t1 = Table(title="Executive 6-Month Revenue vs Expenses")
         t1.add_column("Month", style="cyan")
         t1.add_column("Revenue ($)", style="green", justify="right")
         t1.add_column("Expenses ($)", style="red", justify="right")
         t1.add_column("Net Profit ($)", style="bold yellow", justify="right")
-        t1.add_column("Net Margin", style="magenta", justify="right")
         for r in reversed(cur.fetchall()):
-            rev, exp, net = float(r[1]), float(r[2]), float(r[3])
-            margin = f"{(net / rev * 100):.1f}%" if rev > 0 else "0.0%"
-            t1.add_row(str(r[0])[:7], f"${rev:,.2f}", f"${exp:,.2f}", f"${net:,.2f}", margin)
+            t1.add_row(
+                str(r[0])[:7],
+                f"${float(r[1]):,.2f}",
+                f"${float(r[2]):,.2f}",
+                f"${float(r[3]):,.2f}",
+            )
         console.print(t1)
 
-        # Verification Table: Last 12 Days Inflow/Outflow
+        # Verification 2: Product Line Accrual Timeline
+        console.rule("[bold green]Verification 2: Product Line Accrual Coverage[/bold green]")
+        cur.execute(
+            """
+            SELECT TO_CHAR(month, 'YYYY-MM'), COUNT(DISTINCT product_line), ROUND(SUM(revenue_usd)::numeric, 2)
+            FROM analytics.revenue_by_product
+            GROUP BY 1
+            ORDER BY 1 DESC
+            LIMIT 14;
+            """
+        )
+        t2 = Table(title="Monthly Revenue by Product Line (analytics.revenue_by_product)")
+        t2.add_column("Month", style="cyan")
+        t2.add_column("Products", justify="right")
+        t2.add_column("Accrual Revenue ($)", style="green", justify="right")
+        for r in reversed(cur.fetchall()):
+            t2.add_row(str(r[0]), str(r[1]), f"${float(r[2]):,.2f}")
+        console.print(t2)
+
+        # Verification 3: Recent 12 Days Daily Cash Position
         console.rule(
-            "[bold green]Verification 2: Recent Daily Cash Inflows vs Outflows[/bold green]"
+            "[bold green]Verification 3: Recent Daily Cash Inflows vs Outflows[/bold green]"
         )
         cur.execute(
             """
@@ -577,16 +808,16 @@ def run_pipeline(db_url: str | None = None, label: str = "Database") -> None:
             LIMIT 12;
             """
         )
-        t2 = Table(title="Daily Inflow vs Outflow (No zero gaps, no 50x spikes)")
-        t2.add_column("Date", style="cyan")
-        t2.add_column("Inflows ($)", style="green", justify="right")
-        t2.add_column("Outflows ($)", style="red", justify="right")
-        t2.add_column("Net Flow ($)", style="bold yellow", justify="right")
+        t3 = Table(title="Daily Inflow vs Outflow")
+        t3.add_column("Date", style="cyan")
+        t3.add_column("Inflows ($)", style="green", justify="right")
+        t3.add_column("Outflows ($)", style="red", justify="right")
+        t3.add_column("Net Flow ($)", style="bold yellow", justify="right")
         for r in reversed(cur.fetchall()):
-            t2.add_row(
+            t3.add_row(
                 str(r[0]), f"${float(r[1]):,.2f}", f"${float(r[2]):,.2f}", f"${float(r[3]):,.2f}"
             )
-        console.print(t2)
+        console.print(t3)
 
         console.rule(f"[bold green]Successfully enhanced historical data on {label}![/bold green]")
     finally:
@@ -599,7 +830,7 @@ def main():
         "--db-url",
         type=str,
         default=None,
-        help="Database connection URL (defaults to DATABASE_URL or SUPABASE_DATABASE_URL)",
+        help="Database connection URL (defaults to SUPABASE_DATABASE_URL or DATABASE_URL)",
     )
     parser.add_argument(
         "--both", action="store_true", help="Apply to both Cloud database and local PostgreSQL"
@@ -623,8 +854,6 @@ def main():
                 run_pipeline(local_url, label="Local PostgreSQL")
             except Exception as e:
                 console.log(f"[yellow]Local PostgreSQL notice: {e}[/yellow]")
-        elif not local_url:
-            console.log("[yellow]Notice: DATABASE_URL not set for local PostgreSQL[/yellow]")
     elif args.db_url:
         run_pipeline(args.db_url, label="Target Database")
     elif cloud_url:
@@ -633,7 +862,7 @@ def main():
         run_pipeline(local_url, label="Local PostgreSQL (DATABASE_URL)")
     else:
         console.log(
-            "[red]No database URL specified. Provide --db-url or set DATABASE_URL / SUPABASE_DATABASE_URL in .env[/red]"
+            "[red]No database URL specified. Provide --db-url or set DATABASE_URL / SUPABASE_DATABASE_URL.[/red]"
         )
         sys.exit(1)
 
