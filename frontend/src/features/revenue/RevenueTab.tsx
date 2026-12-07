@@ -1,5 +1,5 @@
 import { useState, useMemo } from 'react';
-import { useRevenue, computeRevenueKpis } from './useRevenue';
+import { useRevenue, computeFilteredRevenueKpis } from './useRevenue';
 import RevenueKpiStrip from './RevenueKpiStrip';
 import { FinancialPerformanceTrendsChart } from './FinancialPerformanceTrendsChart';
 import { BudgetVsActualCard } from './BudgetVsActualCard';
@@ -11,6 +11,7 @@ import RevenueMixChart from './RevenueMixChart';
 import IncomeStatementTable from './IncomeStatementTable';
 import { CrossFilterProvider, useCrossFilter } from '../../lib/CrossFilterContext';
 import ActiveFiltersBar from '../../components/ActiveFiltersBar';
+import FilteredTransactionsCard from '../../components/FilteredTransactionsCard';
 
 interface Props {
   refreshKey?: number;
@@ -25,23 +26,27 @@ function RevenueTabContent({ refreshKey }: Props) {
 
   const rows = data?.revenue_by_product || [];
 
-  // Cross-filtered rows
-  const filteredRows = useMemo(() => {
-    if (!hasActiveFilters || rows.length === 0) return rows;
-    return rows.filter((r) => {
-      if (filters.month && r.month.slice(0, 7) !== filters.month) return false;
-      if (filters.productLine && r.product_line !== filters.productLine) return false;
-      return true;
-    });
-  }, [rows, filters.month, filters.productLine, hasActiveFilters]);
-
-  // Dynamically recalibrate KPIs when filtered
+  // Dynamically recalibrate KPIs & performance trends when filtered by product, month, department, or tier
   const activeKpis = useMemo(() => {
-    if (hasActiveFilters && filteredRows.length > 0) {
-      return computeRevenueKpis(filteredRows, data);
+    if (hasActiveFilters) {
+      return computeFilteredRevenueKpis(rows, data, {
+        month: filters.month,
+        productLine: filters.productLine,
+        department: filters.department,
+        customerTier: filters.customerTier,
+      });
     }
     return kpis;
-  }, [hasActiveFilters, filteredRows, kpis, data]);
+  }, [
+    hasActiveFilters,
+    rows,
+    data,
+    kpis,
+    filters.month,
+    filters.productLine,
+    filters.department,
+    filters.customerTier,
+  ]);
 
   if (error) {
     return (
@@ -181,7 +186,7 @@ function RevenueTabContent({ refreshKey }: Props) {
         <div
           style={{
             display: 'grid',
-            gridTemplateColumns: 'repeat(auto-fit, minmax(460px, 1fr))',
+            gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 460px), 1fr))',
             gap: 20,
             alignItems: 'stretch',
           }}
@@ -196,7 +201,7 @@ function RevenueTabContent({ refreshKey }: Props) {
         <div
           style={{
             display: 'grid',
-            gridTemplateColumns: 'repeat(auto-fit, minmax(460px, 1fr))',
+            gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 460px), 1fr))',
             gap: 20,
             alignItems: 'stretch',
           }}
@@ -225,7 +230,7 @@ function RevenueTabContent({ refreshKey }: Props) {
         <div
           style={{
             display: 'grid',
-            gridTemplateColumns: 'repeat(auto-fit, minmax(460px, 1fr))',
+            gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 460px), 1fr))',
             gap: 20,
             alignItems: 'stretch',
           }}
@@ -238,6 +243,9 @@ function RevenueTabContent({ refreshKey }: Props) {
       {(activeFocus === 'all' || activeFocus === 'products') && rows.length > 0 && (
         <IncomeStatementTable rows={rows} />
       )}
+
+      {/* 6. Contextual Underlying Transactions when cross-filtered */}
+      <FilteredTransactionsCard title="Contributing Revenue & Expense Transactions" />
     </div>
   );
 }

@@ -1,8 +1,9 @@
-import { useMemo, useState } from 'react';
+import { useMemo } from 'react';
 import type { ChartConfiguration, TooltipItem } from 'chart.js';
 import ChartBox from '../../components/charts/ChartBox';
 import { fmt_usd } from '../../lib/api';
 import type { ForecastPoint, ActualHistoryPoint } from './useCashflow';
+import { useCrossFilter } from '../../lib/CrossFilterContext';
 
 interface ActualVsForecastChartProps {
   actualHistory: ActualHistoryPoint[];
@@ -15,7 +16,11 @@ export const ActualVsForecastChart = ({
   actualHistory,
   forecast,
 }: ActualVsForecastChartProps) => {
-  const [selectedScenario, setSelectedScenario] = useState<ScenarioFilter>('all');
+  const { filters, setFilter, toggleFilter } = useCrossFilter();
+  const selectedScenario: ScenarioFilter =
+    filters.scenario === 'p10' || filters.scenario === 'p50' || filters.scenario === 'p90'
+      ? filters.scenario
+      : 'all';
 
   const chartConfig = useMemo<ChartConfiguration<'line'>>(() => {
     // Combine labels: actual dates followed by forecast dates
@@ -205,28 +210,28 @@ export const ActualVsForecastChart = ({
         <div className="filter-group">
           <button
             className={`filter-btn ${selectedScenario === 'all' ? 'active' : ''}`}
-            onClick={() => setSelectedScenario('all')}
+            onClick={() => setFilter('scenario', null)}
             style={{ fontSize: 11, padding: '3px 9px' }}
           >
             All Scenarios
           </button>
           <button
             className={`filter-btn ${selectedScenario === 'p50' ? 'active' : ''}`}
-            onClick={() => setSelectedScenario('p50')}
+            onClick={() => toggleFilter('scenario', 'p50')}
             style={{ fontSize: 11, padding: '3px 9px' }}
           >
             Base (P50)
           </button>
           <button
             className={`filter-btn ${selectedScenario === 'p90' ? 'active' : ''}`}
-            onClick={() => setSelectedScenario('p90')}
+            onClick={() => toggleFilter('scenario', 'p90')}
             style={{ fontSize: 11, padding: '3px 9px' }}
           >
             Best (P90)
           </button>
           <button
             className={`filter-btn ${selectedScenario === 'p10' ? 'active' : ''}`}
-            onClick={() => setSelectedScenario('p10')}
+            onClick={() => toggleFilter('scenario', 'p10')}
             style={{ fontSize: 11, padding: '3px 9px' }}
           >
             Worst (P10)

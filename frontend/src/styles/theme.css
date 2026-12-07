@@ -1918,6 +1918,20 @@ select option {
   position: relative;
 }
 
+.chart-box .chart-box {
+  height: 100% !important;
+}
+
+.grid-ar-split {
+  display: grid;
+  grid-template-columns: minmax(0, 1.8fr) minmax(0, 1.2fr);
+  gap: 16px;
+}
+
+.card {
+  max-width: 100%;
+}
+
 .chart-box canvas {
   width: 100% !important;
   max-width: 100% !important;
@@ -1958,12 +1972,9 @@ select option {
     gap: 14px;
   }
 
-  .grid-2 {
-    grid-template-columns: 1fr !important;
-    gap: 16px;
-  }
-
-  .grid-live {
+  .grid-2,
+  .grid-live,
+  .grid-ar-split {
     grid-template-columns: 1fr !important;
     gap: 16px;
   }

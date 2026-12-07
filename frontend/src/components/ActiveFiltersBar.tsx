@@ -10,6 +10,7 @@ const DIMENSION_CONFIG: Record<keyof FilterState, { label: string; icon: string 
   agingBucket: { label: 'AR Bucket', icon: '⏱️' },
   declineCode: { label: 'Decline Reason', icon: '⚠️' },
   date: { label: 'Date', icon: '📆' },
+  scenario: { label: 'Scenario', icon: '🎯' },
 };
 
 export const ActiveFiltersBar: React.FC = () => {

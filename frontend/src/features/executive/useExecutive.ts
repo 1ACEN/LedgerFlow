@@ -35,6 +35,12 @@ export interface ExecutiveAlert {
   message: string;
 }
 
+export interface ProductBreakdownItem {
+  product_line: string;
+  revenue: number;
+  net_revenue: number;
+}
+
 export interface ExecutiveReportResponse {
   current_cash: number;
   runway_p50: number;
@@ -50,6 +56,7 @@ export interface ExecutiveReportResponse {
   net_margin_pct?: number;
   revenue_growth_mom?: number;
   monthly_comparison?: MonthlyComparisonPoint[];
+  product_breakdown?: ProductBreakdownItem[];
   ar_risk?: ArRiskInfo;
   disputes_risk?: DisputesRiskInfo;
   alerts?: ExecutiveAlert[];
@@ -75,6 +82,7 @@ export interface ExecutiveKpis {
   netMarginPct: number;
   revenueGrowthMoM: number;
   monthlyComparison: MonthlyComparisonPoint[];
+  productBreakdown: ProductBreakdownItem[];
   arRisk: ArRiskInfo;
   disputesRisk: DisputesRiskInfo;
   alerts: ExecutiveAlert[];
@@ -100,6 +108,7 @@ export function computeExecutiveKpis(data: ExecutiveReportResponse | null): Exec
       netMarginPct: 0,
       revenueGrowthMoM: 0,
       monthlyComparison: [],
+      productBreakdown: [],
       arRisk: {
         total_outstanding_usd: 0,
         overdue_90plus_usd: 0,
@@ -157,6 +166,7 @@ export function computeExecutiveKpis(data: ExecutiveReportResponse | null): Exec
     netMarginPct: netMarg,
     revenueGrowthMoM: revGrowth,
     monthlyComparison: data.monthly_comparison || (data as unknown as { monthlyComparison?: MonthlyComparisonPoint[] }).monthlyComparison || [],
+    productBreakdown: data.product_breakdown || [],
     arRisk: data.ar_risk || (data as unknown as { arRisk?: ArRiskInfo }).arRisk || {
       total_outstanding_usd: 0,
       overdue_90plus_usd: 0,
@@ -170,7 +180,11 @@ export function computeExecutiveKpis(data: ExecutiveReportResponse | null): Exec
   };
 }
 
-export function useExecutive(refreshKey?: number) {
+export function useExecutive(
+  refreshKey?: number,
+  selectedMonth?: string | null,
+  selectedDate?: string | null
+) {
   const [data, setData] = useState<ExecutiveReportResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -179,7 +193,11 @@ export function useExecutive(refreshKey?: number) {
     setLoading(true);
     setError(null);
     try {
-      const res = await apiFetch('/reports/executive');
+      const params = new URLSearchParams();
+      if (selectedMonth) params.set('month', selectedMonth);
+      if (selectedDate) params.set('date', selectedDate);
+      const qs = params.toString();
+      const res = await apiFetch(qs ? `/reports/executive?${qs}` : '/reports/executive');
       if (!res.ok) {
         throw new Error(`Failed to load executive report (status ${res.status})`);
       }
@@ -193,7 +211,7 @@ export function useExecutive(refreshKey?: number) {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [selectedMonth, selectedDate]);
 
   useEffect(() => {
     fetchData();

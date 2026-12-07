@@ -171,7 +171,7 @@ function ArAgingTabContent({ refreshKey }: Props) {
 
       {/* View Section 1: Aging Buckets & Risk Stratification */}
       {(activeFocus === 'all' || activeFocus === 'buckets') && (
-        <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1.8fr) minmax(0, 1.2fr)', gap: 16 }}>
+        <div className="grid-ar-split">
           <AgingBucketAnalysisCard buckets={buckets} totalOutstanding={kpis?.total_outstanding_usd || 0} />
           <ArBucketChart aging={aging} />
         </div>
@@ -179,7 +179,7 @@ function ArAgingTabContent({ refreshKey }: Props) {
 
       {/* View Section 2: Collection Efficiency & High-Risk Queue */}
       {(activeFocus === 'all' || activeFocus === 'efficiency' || activeFocus === 'high_risk') && (
-        <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1fr)', gap: 16 }}>
+        <div className="grid-2" style={{ marginBottom: 0 }}>
           {(activeFocus === 'all' || activeFocus === 'efficiency') && (
             <CollectionEfficiencyCard efficiency={efficiency} />
           )}

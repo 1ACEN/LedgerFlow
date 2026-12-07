@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import {
   computeRevenueKpis,
+  computeFilteredRevenueKpis,
   computeMoMGrowth,
   computeProductTotals,
   groupIncomeStatement,
@@ -163,6 +164,51 @@ describe('useRevenue logic', () => {
       expect(kpis.budgetVsActual[0].status).toBe('favorable');
       expect(kpis.performanceTrends).toHaveLength(1);
       expect(kpis.debtStructure.debt_to_equity_ratio).toBe(0.09);
+    });
+
+    it('dynamically updates KPIs and monthly performanceTrends when filtered by productLine and month', () => {
+      const mockResponse = {
+        financial_summary: {
+          total_revenue_ttm: 57000,
+          net_revenue_ttm: 55290,
+          operating_expenses_ttm: 21660,
+          operating_income_ttm: 33630,
+          net_profit_ttm: 28585.5,
+          gross_margin_pct: 97,
+          operating_margin_pct: 59,
+          net_margin_pct: 50.1,
+          mom_growth_pct: 33,
+          cash_flow_net_30d: 10000,
+        },
+        financial_performance_trends: [
+          { month: '2024-01', gross_revenue: 15000, cogs: 450, operating_expenses: 5700, operating_income: 8850, operating_margin_pct: 59 },
+          { month: '2024-02', gross_revenue: 18000, cogs: 540, operating_expenses: 6840, operating_income: 10620, operating_margin_pct: 59 },
+          { month: '2024-03', gross_revenue: 24000, cogs: 720, operating_expenses: 9120, operating_income: 14160, operating_margin_pct: 59 },
+        ],
+        budget_vs_actual: [
+          { line_item: 'Gross Invoiced Revenue', category: 'Revenue', actual_usd: 57000, budget_usd: 54000, variance_usd: 3000, variance_pct: 5.6, status: 'favorable' as const },
+        ],
+      };
+
+      // Filter by subscriptions product line only
+      const prodFiltered = computeFilteredRevenueKpis(sampleRows, mockResponse, {
+        productLine: 'subscriptions',
+      });
+      // Subscriptions total across Jan-Mar: 10000 + 12000 + 15000 = 37000
+      expect(prodFiltered.totalRevenue).toBe(37000);
+      expect(prodFiltered.performanceTrends).toHaveLength(3);
+      expect(prodFiltered.performanceTrends[0].gross_revenue).toBe(10000);
+      expect(prodFiltered.performanceTrends[2].gross_revenue).toBe(15000);
+      expect(prodFiltered.budgetVsActual[0].actual_usd).toBe(37000);
+
+      // Compound filter: subscriptions + 2024-03
+      const bothFiltered = computeFilteredRevenueKpis(sampleRows, mockResponse, {
+        productLine: 'subscriptions',
+        month: '2024-03',
+      });
+      expect(bothFiltered.totalRevenue).toBe(15000);
+      expect(bothFiltered.momGrowth).toBe(25); // (15000 - 12000) / 12000 = 25%
+      expect(bothFiltered.performanceTrends).toHaveLength(3); // keeps product trend across months
     });
   });
 });

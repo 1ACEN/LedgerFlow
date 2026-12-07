@@ -72,11 +72,11 @@ export default function RevenueMixChart({ rows }: Props) {
         cutout: '62%',
         plugins: {
           legend: {
-            position: 'right',
+            position: 'bottom',
             labels: {
               color: '#8da2c0',
               font: { size: 11 },
-              padding: 14,
+              padding: 12,
               usePointStyle: true,
               pointStyleWidth: 8,
             },

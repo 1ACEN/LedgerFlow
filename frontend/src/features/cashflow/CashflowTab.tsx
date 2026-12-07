@@ -9,6 +9,7 @@ import WeeklyFlowChart from './WeeklyFlowChart';
 import WeeklyFlowTable from './WeeklyFlowTable';
 import { CrossFilterProvider, useCrossFilter } from '../../lib/CrossFilterContext';
 import ActiveFiltersBar from '../../components/ActiveFiltersBar';
+import FilteredTransactionsCard from '../../components/FilteredTransactionsCard';
 
 interface Props {
   refreshKey?: number;
@@ -225,6 +226,9 @@ function CashflowTabContent({ refreshKey }: Props) {
           <WeeklyFlowTable weekly={data?.weekly || []} />
         </div>
       )}
+
+      {/* Contextual Underlying Cashflow Transactions */}
+      <FilteredTransactionsCard title="Contributing Cash Flow Transactions" />
     </div>
   );
 }

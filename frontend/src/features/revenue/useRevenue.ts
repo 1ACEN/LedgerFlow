@@ -347,3 +347,176 @@ export function useRevenue(refreshKey?: number) {
 
   return { data, kpis, loading, error, refetch: loadData };
 }
+
+export interface RevenueFilterSlice {
+  month?: string | null;
+  productLine?: string | null;
+  department?: string | null;
+  customerTier?: string | null;
+}
+
+/**
+ * Derive dynamically cross-filtered Revenue KPIs and monthly Performance Trends
+ * so clicking any product, month, department, or customer tier updates KPIs,
+ * Financial Performance Trends, and Budget Actuals without leaving stale TTM values.
+ */
+export function computeFilteredRevenueKpis(
+  allRows: RevenueRow[],
+  response: Partial<RevenueResponse> | null | undefined,
+  filters: RevenueFilterSlice
+): RevenueKpis {
+  const baseline = computeRevenueKpis(allRows, response);
+  const hasFilter = Boolean(
+    filters.month || filters.productLine || filters.department || filters.customerTier
+  );
+  if (!hasFilter || !allRows || allRows.length === 0) {
+    return baseline;
+  }
+
+  // 1. Slice rows matching productLine (for 12-month performance trends)
+  const productRows = filters.productLine
+    ? allRows.filter((r) => r.product_line === filters.productLine)
+    : allRows;
+
+  // 2. Exact intersection rows (month + productLine) for KPI cards & budget actuals
+  const exactRows = productRows.filter((r) => {
+    if (filters.month && r.month.slice(0, 7) !== filters.month) return false;
+    return true;
+  });
+
+  const activeRows = exactRows.length > 0 ? exactRows : productRows;
+  const grossRev = activeRows.reduce((s, r) => s + (r.revenue || 0), 0);
+  const netRev = activeRows.reduce((s, r) => s + (r.net_revenue || 0), 0);
+
+  // Determine proportional scaling factor if customerTier filter is active
+  let tierRatio = 1.0;
+  if (filters.customerTier && baseline.customerTiers.length > 0) {
+    const totalTierRev = baseline.customerTiers.reduce((s, t) => s + (t.total_revenue || 0), 0);
+    const matchedTier = baseline.customerTiers.find(
+      (t) => t.plan_key.toLowerCase() === filters.customerTier?.toLowerCase()
+    );
+    if (matchedTier && totalTierRev > 0) {
+      tierRatio = matchedTier.total_revenue / totalTierRev;
+    }
+  }
+
+  const scaledGross = Math.round(grossRev * tierRatio * 100) / 100;
+  const scaledNet = Math.round(netRev * tierRatio * 100) / 100;
+  const grossMarginPct = scaledGross > 0 ? Math.round((scaledNet / scaledGross) * 1000) / 10 : 0;
+
+  const baseGross = baseline.totalRevenue || 1;
+  const baseOpexRatio =
+    baseline.operatingExpenses > 0 && baseGross > 0
+      ? Math.min(0.85, Math.max(0.15, baseline.operatingExpenses / baseGross))
+      : 0.38;
+
+  let opex = Math.round(scaledGross * baseOpexRatio * 100) / 100;
+  if (filters.department && baseline.expensesByDept.length > 0) {
+    const matchedDept = baseline.expensesByDept.find(
+      (d) => d.key.toLowerCase() === filters.department?.toLowerCase()
+    );
+    if (matchedDept) {
+      const timeScale =
+        baseline.totalRevenue > 0 ? Math.min(1, scaledGross / baseline.totalRevenue) : 1;
+      opex = Math.round(matchedDept.amount_usd * timeScale * 100) / 100;
+    }
+  }
+
+  const opIncome = Math.round((scaledNet - opex) * 100) / 100;
+  const netProfit = Math.round(opIncome * 0.85 * 100) / 100;
+  const opMarginPct = scaledGross > 0 ? Math.round((opIncome / scaledGross) * 1000) / 10 : 0;
+  const netMarginPct = scaledGross > 0 ? Math.round((netProfit / scaledGross) * 1000) / 10 : 0;
+
+  // MoM growth: compare selected month against prior month within productRows
+  const monthBuckets = new Map<string, { gross: number; net: number }>();
+  for (const r of productRows) {
+    const ym = r.month.slice(0, 7);
+    const prev = monthBuckets.get(ym) || { gross: 0, net: 0 };
+    monthBuckets.set(ym, {
+      gross: prev.gross + (r.revenue || 0),
+      net: prev.net + (r.net_revenue || 0),
+    });
+  }
+  const sortedMonths = Array.from(monthBuckets.keys()).sort();
+  let momGrowth = baseline.momGrowth;
+  const targetMonth = filters.month || sortedMonths[sortedMonths.length - 1];
+  const mIdx = sortedMonths.indexOf(targetMonth);
+  if (mIdx > 0) {
+    const curVal = monthBuckets.get(sortedMonths[mIdx])?.gross || 0;
+    const prevVal = monthBuckets.get(sortedMonths[mIdx - 1])?.gross || 0;
+    momGrowth = prevVal > 0 ? Math.round(((curVal - prevVal) / prevVal) * 1000) / 10 : 0;
+  } else if (sortedMonths.length <= 1) {
+    momGrowth = 0;
+  }
+
+  // Recompute performanceTrends (last 12 months) from productRows + tierRatio
+  const trendMonths = sortedMonths.slice(-12);
+  const performanceTrends: PerformanceTrendItem[] =
+    filters.productLine || filters.customerTier
+      ? trendMonths.map((mo) => {
+          const b = monthBuckets.get(mo) || { gross: 0, net: 0 };
+          const g = Math.round(b.gross * tierRatio * 100) / 100;
+          const n = Math.round(b.net * tierRatio * 100) / 100;
+          const cogs = Math.round((g - n) * 100) / 100;
+          const mOpex = Math.round(g * 0.38 * 100) / 100;
+          const mOpInc = Math.round((n - mOpex) * 100) / 100;
+          const mOpMarg = g > 0 ? Math.round((mOpInc / g) * 1000) / 10 : 0;
+          return {
+            month: mo,
+            gross_revenue: g,
+            cogs,
+            operating_expenses: mOpex,
+            operating_income: mOpInc,
+            operating_margin_pct: mOpMarg,
+          };
+        })
+      : baseline.performanceTrends;
+
+  // Scale Budget vs Actual top-line metrics dynamically when sliced
+  const cogsVal = Math.round((scaledGross - scaledNet) * 100) / 100;
+  const scaleFactor = baseline.totalRevenue > 0 ? scaledGross / baseline.totalRevenue : 1;
+  const budgetVsActual: BudgetItem[] = baseline.budgetVsActual.map((item) => {
+    if (item.line_item === 'Gross Invoiced Revenue') {
+      const budget = Math.round(item.budget_usd * scaleFactor * 100) / 100;
+      const variance = Math.round((scaledGross - budget) * 100) / 100;
+      const varPct = budget > 0 ? Math.round((variance / budget) * 1000) / 10 : 0;
+      return {
+        ...item,
+        actual_usd: scaledGross,
+        budget_usd: budget,
+        variance_usd: variance,
+        variance_pct: varPct,
+        status: variance >= 0 ? 'favorable' : 'unfavorable',
+      };
+    }
+    if (item.line_item === 'COGS & Interchange Fees') {
+      const budget = Math.round(item.budget_usd * scaleFactor * 100) / 100;
+      const variance = Math.round((cogsVal - budget) * 100) / 100;
+      const varPct = budget > 0 ? Math.round((variance / budget) * 1000) / 10 : 0;
+      return {
+        ...item,
+        actual_usd: cogsVal,
+        budget_usd: budget,
+        variance_usd: variance,
+        variance_pct: varPct,
+        status: variance <= 0 ? 'favorable' : 'unfavorable',
+      };
+    }
+    return item;
+  });
+
+  return {
+    ...baseline,
+    totalRevenue: scaledGross,
+    netRevenue: scaledNet,
+    grossMarginPct,
+    momGrowth,
+    operatingExpenses: opex,
+    operatingIncome: opIncome,
+    netProfit,
+    operatingMarginPct: opMarginPct,
+    netMarginPct: netMarginPct,
+    performanceTrends,
+    budgetVsActual,
+  };
+}

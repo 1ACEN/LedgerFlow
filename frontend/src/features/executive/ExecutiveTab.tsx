@@ -10,6 +10,9 @@ import { DailyFlowsChart } from './DailyFlowsChart';
 import { ExecutiveFlowsTable } from './ExecutiveFlowsTable';
 import { CrossFilterProvider, useCrossFilter } from '../../lib/CrossFilterContext';
 import ActiveFiltersBar from '../../components/ActiveFiltersBar';
+import FilteredTransactionsCard from '../../components/FilteredTransactionsCard';
+import { fmt_usd } from '../../lib/api';
+import { formatDimensionLabel } from '../../lib/crossFilterUtils';
 
 interface ExecutiveTabProps {
   refreshKey?: number;
@@ -18,8 +21,12 @@ interface ExecutiveTabProps {
 type DeepDiveView = 'all' | 'trajectory' | 'daily' | 'ledger';
 
 const ExecutiveTabContent: React.FC<ExecutiveTabProps> = ({ refreshKey }) => {
-  const { data, kpis, loading, error, refetch } = useExecutive(refreshKey);
-  const { filters } = useCrossFilter();
+  const { filters, toggleFilter } = useCrossFilter();
+  const { data, kpis, loading, error, refetch } = useExecutive(
+    refreshKey,
+    filters.month,
+    filters.date
+  );
   const [deepDiveView, setDeepDiveView] = useState<DeepDiveView>('all');
 
   const trend = data?.cash_trend || [];
@@ -278,6 +285,118 @@ const ExecutiveTabContent: React.FC<ExecutiveTabProps> = ({ refreshKey }) => {
               <ExecutiveFlowsTable trend={trend} />
             </div>
           )}
+
+          {/* Contextual Product Breakdown for Selected Period (Month / Date / Trailing 30D) */}
+          {kpis.productBreakdown && kpis.productBreakdown.length > 0 && (
+            <div className="card animate-in" style={{ marginTop: 4 }}>
+              <div
+                className="card-header"
+                style={{
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  flexWrap: 'wrap',
+                  gap: 8,
+                }}
+              >
+                <div>
+                  <span className="card-title">
+                    Product-Wise Revenue Contribution
+                    {filters.date
+                      ? ` (${filters.date})`
+                      : filters.month
+                      ? ` (${filters.month})`
+                      : ' (Trailing 30D)'}
+                  </span>
+                  <span className="card-subtitle" style={{ display: 'block' }}>
+                    Click a product line to inspect its underlying transactions below
+                  </span>
+                </div>
+              </div>
+              <div
+                className="card-body"
+                style={{
+                  display: 'grid',
+                  gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 210px), 1fr))',
+                  gap: 12,
+                }}
+              >
+                {(() => {
+                  const totalProdRev =
+                    kpis.productBreakdown.reduce((s, p) => s + p.revenue, 0) || 1;
+                  return kpis.productBreakdown.map((item) => {
+                    const pct = Math.round((item.revenue / totalProdRev) * 100);
+                    const isSelected = filters.productLine === item.product_line;
+                    const dimmed = !!filters.productLine && !isSelected;
+                    return (
+                      <button
+                        key={item.product_line}
+                        type="button"
+                        onClick={() => toggleFilter('productLine', item.product_line)}
+                        style={{
+                          textAlign: 'left',
+                          padding: '10px 12px',
+                          borderRadius: 8,
+                          border: isSelected
+                            ? '1px solid var(--accent)'
+                            : '1px solid var(--border)',
+                          background: isSelected ? 'var(--accent-soft)' : 'var(--bg-secondary)',
+                          cursor: 'pointer',
+                          opacity: dimmed ? 0.38 : 1,
+                          transition: 'all 0.15s ease',
+                        }}
+                      >
+                        <div
+                          style={{
+                            display: 'flex',
+                            justifyContent: 'space-between',
+                            alignItems: 'center',
+                            fontSize: 12,
+                            fontWeight: 600,
+                            color: isSelected ? 'var(--accent)' : 'var(--text-primary)',
+                            marginBottom: 4,
+                          }}
+                        >
+                          <span>{formatDimensionLabel('productLine', item.product_line)}</span>
+                          <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>{pct}%</span>
+                        </div>
+                        <div
+                          style={{
+                            fontSize: 15,
+                            fontWeight: 700,
+                            fontFamily: "'JetBrains Mono', monospace",
+                            color: 'var(--text-primary)',
+                            marginBottom: 6,
+                          }}
+                        >
+                          {fmt_usd(item.revenue)}
+                        </div>
+                        <div
+                          style={{
+                            height: 4,
+                            background: 'var(--track-bg)',
+                            borderRadius: 2,
+                            overflow: 'hidden',
+                          }}
+                        >
+                          <div
+                            style={{
+                              width: `${Math.min(100, pct)}%`,
+                              height: '100%',
+                              background: 'var(--accent)',
+                            }}
+                          />
+                        </div>
+                      </button>
+                    );
+                  });
+                })()}
+              </div>
+            </div>
+          )}
+
+          {/* Contextual Underlying Transaction Drilldown when cross-filtered */}
+          <FilteredTransactionsCard title="Contributing Underlying Transactions" />
         </div>
       </div>
     </div>

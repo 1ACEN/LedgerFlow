@@ -43,9 +43,12 @@ describe('crossFilterUtils & Filtering Logic', () => {
     expect(formatFilterLabel('agingBucket', 'current')).toBe('Current (0-30 Days)');
   });
 
-  it('formatFilterLabel formats decline codes properly', () => {
+  it('formatFilterLabel formats decline codes and scenarios properly', () => {
     expect(formatFilterLabel('declineCode', 'card_declined')).toBe('Card Declined');
     expect(formatFilterLabel('declineCode', 'insufficient_funds')).toBe('Insufficient Funds');
+    expect(formatFilterLabel('scenario', 'p10')).toBe('Worst-Case (P10)');
+    expect(formatFilterLabel('scenario', 'p50')).toBe('Base-Case (P50)');
+    expect(formatFilterLabel('scenario', 'p90')).toBe('Best-Case (P90)');
   });
 
   it('simulates toggle filter behavior correctly', () => {

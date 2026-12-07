@@ -32,32 +32,34 @@ export const RevenueVsExpensesChart: React.FC<RevenueVsExpensesChartProps> = ({ 
 
   const labels = useMemo(() => data.map((d) => d.month), [data]);
 
+  const activeMonth = filters.month || (filters.date ? filters.date.slice(0, 7) : null);
+
   const chartConfig = useMemo<ChartConfiguration<'bar' | 'line'>>(() => {
     const revenue = data.map((d) => d.revenue);
     const expenses = data.map((d) => d.expenses);
     const profit = data.map((d) => d.net_profit);
-    const isFiltered = !!filters.month;
+    const isFiltered = !!activeMonth;
 
     const revColors = labels.map((m) =>
-      isFiltered && m !== filters.month
+      isFiltered && m !== activeMonth
         ? dimColor('rgba(59, 130, 246, 0.85)', 0.22)
         : 'rgba(59, 130, 246, 0.85)'
     );
 
     const expColors = labels.map((m) =>
-      isFiltered && m !== filters.month
+      isFiltered && m !== activeMonth
         ? dimColor('rgba(244, 63, 94, 0.8)', 0.22)
         : 'rgba(244, 63, 94, 0.8)'
     );
 
     const profitPointColors = labels.map((m) =>
-      isFiltered && m !== filters.month ? dimColor('#10b981', 0.22) : '#10b981'
+      isFiltered && m !== activeMonth ? dimColor('#10b981', 0.22) : '#10b981'
     );
 
     return {
       type: 'bar',
       data: {
-        labels: labels.map((m) => (m === filters.month ? `▶ ${m}` : m)),
+        labels: labels.map((m) => (m === activeMonth ? `▶ ${m}` : m)),
         datasets: [
           {
             type: 'bar',
@@ -93,7 +95,7 @@ export const RevenueVsExpensesChart: React.FC<RevenueVsExpensesChartProps> = ({ 
             pointBackgroundColor: profitPointColors,
             pointBorderColor: '#ffffff',
             pointBorderWidth: 2,
-            pointRadius: labels.map((m) => (m === filters.month ? 7 : 4)),
+            pointRadius: labels.map((m) => (m === activeMonth ? 7 : 4)),
             pointHoverRadius: 7,
             tension: 0.35,
             order: 1,
@@ -158,7 +160,7 @@ export const RevenueVsExpensesChart: React.FC<RevenueVsExpensesChartProps> = ({ 
         },
       },
     };
-  }, [data, filters.month, labels]);
+  }, [data, activeMonth, labels]);
 
   return (
     <div className="card animate-in stagger-2" style={{ height: '100%' }}>

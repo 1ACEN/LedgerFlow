@@ -120,6 +120,18 @@ export function formatDimensionLabel(dimension: string, value: string): string {
     return value.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
   }
 
+  if (dimension === 'scenario') {
+    const scenarioLabels: Record<string, string> = {
+      worst_case: 'Worst-Case (P10)',
+      base_case: 'Base-Case (P50)',
+      best_case: 'Best-Case (P90)',
+      p10: 'Worst-Case (P10)',
+      p50: 'Base-Case (P50)',
+      p90: 'Best-Case (P90)',
+    };
+    return scenarioLabels[value] || value;
+  }
+
   return value;
 }
 

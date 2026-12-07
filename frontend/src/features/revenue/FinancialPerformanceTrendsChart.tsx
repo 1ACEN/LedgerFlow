@@ -192,8 +192,10 @@ export const FinancialPerformanceTrendsChart = ({
         </span>
       </div>
 
-      <div className="card-body" style={{ height: 320 }}>
-        <ChartBox config={chartConfig} onElementClick={handleElementClick} />
+      <div className="card-body">
+        <div className="chart-box" style={{ height: 320, cursor: 'pointer' }}>
+          <ChartBox config={chartConfig} onElementClick={handleElementClick} />
+        </div>
       </div>
     </div>
   );

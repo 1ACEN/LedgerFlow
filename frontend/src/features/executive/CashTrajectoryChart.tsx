@@ -2,6 +2,7 @@ import React, { useMemo } from 'react';
 import type { ChartConfiguration } from 'chart.js';
 import ChartBox from '../../components/charts/ChartBox';
 import type { CashTrendPoint } from './useExecutive';
+import { useCrossFilter } from '../../lib/CrossFilterContext';
 
 interface CashTrajectoryChartProps {
   trend: CashTrendPoint[];
@@ -26,9 +27,15 @@ function fmtUsdFull(v: number): string {
 }
 
 export const CashTrajectoryChart: React.FC<CashTrajectoryChartProps> = ({ trend }) => {
+  const { filters, toggleFilter } = useCrossFilter();
+
   const chartConfig = useMemo<ChartConfiguration<'line'>>(() => {
-    const labels = trend.map(pt => pt.date.slice(5)); // 'MM-DD'
-    const cashData = trend.map(pt => pt.cash);
+    const labels = trend.map((pt) => {
+      const short = pt.date.slice(5);
+      return pt.date === filters.date ? `▶ ${short}` : short;
+    }); // 'MM-DD'
+    const cashData = trend.map((pt) => pt.cash);
+    const pointRadii = trend.map((pt) => (pt.date === filters.date ? 7 : 0));
 
     return {
       type: 'line',
@@ -51,8 +58,11 @@ export const CashTrajectoryChart: React.FC<CashTrajectoryChartProps> = ({ trend 
             fill: true,
             tension: 0.35,
             borderWidth: 2.5,
-            pointRadius: 0,
-            pointHoverRadius: 5,
+            pointRadius: pointRadii,
+            pointBackgroundColor: '#10b981',
+            pointBorderColor: '#ffffff',
+            pointBorderWidth: 2,
+            pointHoverRadius: 6,
             pointHoverBackgroundColor: '#10b981',
             pointHoverBorderColor: '#ffffff',
             pointHoverBorderWidth: 2,
@@ -72,7 +82,7 @@ export const CashTrajectoryChart: React.FC<CashTrajectoryChartProps> = ({ trend 
             callbacks: {
               title: (items) => {
                 const idx = items[0]?.dataIndex ?? 0;
-                return `Date: ${trend[idx]?.date || ''}`;
+                return `Date: ${trend[idx]?.date || ''} (Click to filter)`;
               },
               label: (ctx) => `Cumulative Cash: ${fmtUsdFull(ctx.parsed.y ?? 0)}`,
             },
@@ -96,21 +106,29 @@ export const CashTrajectoryChart: React.FC<CashTrajectoryChartProps> = ({ trend 
         },
       },
     };
-  }, [trend]);
+  }, [trend, filters.date]);
 
   return (
     <div className="card animate-in stagger-3">
       <div className="card-header">
         <div>
-          <span className="card-title">30-Day Cumulative Cash Trajectory</span>
+          <span className="card-title">
+            {filters.month ? `${filters.month} Cumulative Cash Trajectory` : '30-Day Cumulative Cash Trajectory'}
+          </span>
           <span className="card-subtitle" style={{ display: 'block' }}>
-            Daily liquidity balance across operating & treasury reserves
+            Daily liquidity balance across operating &amp; treasury reserves (Click point to select date)
           </span>
         </div>
       </div>
       <div className="card-body">
-        <div className="chart-box">
-          <ChartBox config={chartConfig} />
+        <div className="chart-box" style={{ height: 260, cursor: 'pointer' }}>
+          <ChartBox
+            config={chartConfig}
+            onElementClick={(info) => {
+              const clickedDate = trend[info.index]?.date;
+              if (clickedDate) toggleFilter('date', clickedDate);
+            }}
+          />
         </div>
       </div>
     </div>

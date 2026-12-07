@@ -8,6 +8,7 @@ export interface FilterState {
   agingBucket: string | null;
   declineCode: string | null;
   date: string | null;
+  scenario: string | null;
 }
 
 export type CrossFilterState = FilterState;
@@ -20,6 +21,7 @@ export const INITIAL_FILTERS: FilterState = {
   agingBucket: null,
   declineCode: null,
   date: null,
+  scenario: null,
 };
 
 interface CrossFilterContextValue {
@@ -56,10 +58,18 @@ export const CrossFilterProvider: React.FC<CrossFilterProviderProps> = ({
   }, []);
 
   const toggleFilter = useCallback((key: keyof FilterState, value: string) => {
-    setFilters((prev) => ({
-      ...prev,
-      [key]: prev[key] === value ? null : value,
-    }));
+    setFilters((prev) => {
+      const nextVal = prev[key] === value ? null : value;
+      const next: FilterState = {
+        ...prev,
+        [key]: nextVal,
+      };
+      // Keep date and month consistent: switching month clears conflicting date outside that month
+      if (key === 'month' && nextVal && prev.date && !prev.date.startsWith(nextVal)) {
+        next.date = null;
+      }
+      return next;
+    });
   }, []);
 
   const clearFilter = useCallback((key: keyof FilterState) => {
